@@ -6,7 +6,7 @@ const TYPES = ['Book', 'Movie', 'TV', 'Anime', 'Game', 'Podcast', 'Other']; // a
 const LEGACY_TYPE = { Comic: 'Book', Manga: 'Book' }; // books, comics and manga are one type now; older entries are folded in when the file loads
 const TYPE_LABEL = { Book: 'Books & Comics' };
 const typeLabel = t => TYPE_LABEL[t] || t;
-const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '', lbxUser: '', lbxAuto: true, lbxSeen: null };
+const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, coverShapes: true, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '', lbxUser: '', lbxAuto: true, lbxSeen: null };
 const SUPPORT_URL = 'https://buymeacoffee.com/arnavratan'; // optional support link shown in settings
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -803,8 +803,16 @@ function episodePicker(plugin, parent, o) {
 
 /* ───────────── UI helpers ───────────── */
 
+/** One cover shape per media type: the height for a width of 1. Movies, TV, anime (and anything not listed) are ordinary 2:3 posters. */
+const COVER_H = { Game: 4 / 3, Book: 1 / 0.66, Podcast: 1 };
+let COVER_SHAPES = true; // kept in sync with the "Shape covers by media type" setting; off: every cover is a 2:3 poster
+const coverH = type => (COVER_SHAPES && COVER_H[type]) || 1.5;
+/** In a list of results, shorter covers stand on the same line as the tallest one, so the titles line up. */
+const cardTop = (grid, list) => grid.style.setProperty('--mc-top', Math.max(1, ...list.map(r => coverH(r.type))).toFixed(4));
+
 function coverEl(parent, e, cls) {
-  const wrap = parent.createDiv({ cls: 'mc-cover ' + (cls || '') });
+  const wrap = parent.createDiv({ cls: 'mc-cover ' + (cls || '') }), hr = coverH(e.type);
+  wrap.style.setProperty('--mc-hr', hr.toFixed(4));
   wrap.dataset.type = e.type;
   const ph = () => {
     wrap.empty(); wrap.addClass('mc-nocover');
@@ -814,8 +822,8 @@ function coverEl(parent, e, cls) {
   const src = imgUrl(e.coverUrl);
   if (!src) ph();
   else { const img = wrap.createEl('img', { attr: { src, alt: e.title, loading: 'lazy', referrerpolicy: 'no-referrer', draggable: 'false' } }); img.onerror = ph;
-    img.onload = () => { // art that isn't poster-shaped (square podcast art, most games, landscape images): shown whole on a blurred backdrop instead of being cropped
-      if (img.naturalHeight && Math.abs(img.naturalWidth / img.naturalHeight / (2 / 3) - 1) > 0.025) { wrap.addClass('mc-land'); wrap.style.setProperty('--mc-bg', `url("${src}")`); }
+    img.onload = () => { // art of another shape than its frame: shown whole on a blurred backdrop instead of being cropped
+      if (img.naturalHeight && Math.abs(img.naturalWidth / img.naturalHeight * hr - 1) > (COVER_SHAPES ? 0.04 : 0.025)) { wrap.addClass('mc-land'); wrap.style.setProperty('--mc-bg', `url("${src}")`); }
     };
   }
   return wrap;
@@ -881,7 +889,7 @@ class AddModal extends Modal {
     this.renderResults();
   }
   renderResults() {
-    this.grid.empty();
+    this.grid.empty(); cardTop(this.grid, this.results);
     this.results.forEach(r => {
       const card = this.grid.createDiv({ cls: 'mc-card', attr: { tabindex: '0', role: 'button' } });
       coverEl(card, r);
@@ -1345,6 +1353,7 @@ class MatchModal extends Modal {
     if (tok !== this.tok) return;
     const list = rankResults(results.filter(r => r.src && r.pid), raw, q, y || (e && e.year) || 0);
     this.status.setText(list.length ? `${list.length} result${list.length === 1 ? '' : 's'}. Click the right one.${errors.length ? ' · ' + errors.join(' · ') : ''}` : (errors.join(' · ') || 'No results. Try another spelling.'));
+    cardTop(this.grid, list);
     list.forEach(r => {
       const now = e && r.src === e.src && r.pid === e.pid, card = this.grid.createDiv({ cls: 'mc-card' + (now ? ' sel' : ''), attr: { tabindex: '0', role: 'button' } });
       coverEl(card, r);
@@ -1820,7 +1829,7 @@ class CalView extends ItemView {
     const off = (first.getDay() - (mon ? 1 : 0) + 7) % 7;
     const dim = new Date(this.year, this.month + 1, 0).getDate();
     const weeks = Math.ceil((off + dim) / 7);
-    const grid = g.createDiv({ cls: 'mc-grid mc-body' }); if (this.anim) grid.addClass('mc-arrive'); const rowH = stacked ? [1.5, 52] : [3, 34]; grid.style.gridTemplateRows = `repeat(${weeks}, minmax(calc(min(${cw}px, 100cqw / 7) * ${rowH[0]} + ${rowH[1]}px), 1fr))`; // covers never get wider than a day, so rows needn't be taller than that
+    const grid = g.createDiv({ cls: 'mc-grid mc-body' }); if (this.anim) grid.addClass('mc-arrive'); const tallest = COVER_SHAPES ? Math.max(1.5, ...Object.values(COVER_H)) : 1.5, rowH = stacked ? [tallest, 52] : [tallest * 2, 34]; grid.style.gridTemplateRows = `repeat(${weeks}, minmax(calc(min(${cw}px, 100cqw / 7) * ${rowH[0]} + ${rowH[1]}px), 1fr))`; // covers never get wider than a day, so rows needn't be taller than that
     const map = this.plugin.store.byDate(t => this.plugin.shows(t)), today = fmt(new Date());
     for (let i = 0; i < weeks * 7; i++) {
       const d = new Date(this.year, this.month, 1 - off + i), ds = fmt(d), items = map.get(ds) || [];
@@ -1835,10 +1844,11 @@ class CalView extends ItemView {
         shown = items.slice(0, max); hidden = items.length - shown.length;
         covers.style.setProperty('--mc-gaps', String(Math.max(shown.length - 1, 1))); covers.style.setProperty('--mc-behind', String(Math.max(shown.length - 1, 0)));
       } else { const over = items.length > max; shown = over ? items.slice(0, max - 1) : items; hidden = items.length - shown.length; }
+      if (stacked) covers.style.setProperty('--mc-tall', Math.max(1, ...shown.map(e => coverH(e.type))).toFixed(4)); // different shapes stand on one line, like books on a shelf
       shown.forEach((e, idx) => {
         const host = stacked ? covers.createDiv({ cls: 'mc-slot' }) : covers; // the slot stays put while its card lifts, so hovering doesn't flicker
         const el = coverEl(host, e), hit = stacked ? host : el;
-        if (stacked) host.style.zIndex = String(shown.length - idx);
+        if (stacked) { host.style.zIndex = String(shown.length - idx); host.style.setProperty('--mc-hr', coverH(e.type).toFixed(4)); }
         hit.setAttr('title', `${e.title} (${[e.type, epsLabel(e.eps)].filter(Boolean).join(', ')})`);
         hit.dataset.id = e.id; if (this.sel.has(e.id)) hit.addClass('is-sel');
         hit.onclick = ev => { ev.stopPropagation(); if (this.selecting) { this.toggleSel(e.id); return; } new DetailsModal(this.app, this.plugin, e).open(); };
@@ -2210,6 +2220,8 @@ class SettingsTab extends PluginSettingTab {
     new Setting(c).setName('Week starts on Monday').addToggle(t => t.setValue(p.settings.weekStartsMonday).onChange(async v => { p.settings.weekStartsMonday = v; await p.save(); redraw(); }));
     new Setting(c).setName('Cover size').setDesc('Width of each cover in the calendar, in pixels (also adjustable from the calendar toolbar).')
       .addSlider(s => s.setLimits(24, 120, 2).setValue(p.settings.coverWidth).setDynamicTooltip().onChange(async v => { p.settings.coverWidth = v; await p.save(); redraw(); }));
+    new Setting(c).setName('Shape covers by media type').setDesc('Podcasts are square, games are 3:4, and books, movies and shows are posters. Turn off to give every cover the same poster shape.')
+      .addToggle(t => t.setValue(p.settings.coverShapes !== false).onChange(async v => { p.settings.coverShapes = COVER_SHAPES = v; await p.save(); redraw(); }));
     new Setting(c).setName('Covers shown per day').setDesc('Extra entries collapse into a “+N” tile.')
       .addSlider(s => s.setLimits(2, 12, 1).setValue(p.settings.maxCovers).setDynamicTooltip().onChange(async v => { p.settings.maxCovers = v; await p.save(); redraw(); }));
     new Setting(c).setName('Stack covers like a deck').setDesc('Overlap each day’s covers like a deck of cards: hover to lift one, drag a card onto another to reorder. Turn off for a plain grid.')
@@ -2293,6 +2305,7 @@ module.exports = class MediaCalendarPlugin extends Plugin {
   async onload() {
     APP = this.app;
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    COVER_SHAPES = this.settings.coverShapes !== false;
     GLASS_BLUR = Number.isFinite(+this.settings.modalBlur) ? +this.settings.modalBlur : DEFAULTS.modalBlur;
     this.store = new Store(this);
     this.lbx = new LetterboxdFeed(this);

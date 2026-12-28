@@ -97,7 +97,7 @@ Add keys under **Settings → Media Consumption Calendar → Online info**. Keys
 
 ## Settings
 
-- **Calendar:** week start, cover size, covers per day, deck stacking, what dragging to another day does, and the Month in review and On this day panels.
+- **Calendar:** week start, cover size, cover shapes, covers per day, deck stacking, what dragging to another day does, and the Month in review and On this day panels.
 - **Online info:** keys, fetch info when adding, fetch info for existing entries, retry unmatched titles.
 - **Letterboxd:** import your diary, username, automatic refresh.
 - **Windows:** stills behind titles, frosted windows, window blur and width.
@@ -117,6 +117,9 @@ Add keys under **Settings → Media Consumption Calendar → Online info**. Keys
 The plugin uses your theme's CSS variables. The detail card and windows are frosted by default; turn **Frosted windows** off for solid panels.
 
 ## Changelog
+
+### 3.3.0
+- Covers are shaped by media type: square podcasts, 3:4 games, and posters for books, movies and shows. Turn off **Shape covers by media type** in the settings to give every cover the same poster shape
 
 ### 3.2.0
 - Import your Letterboxd diary from its ZIP, and keep it up to date from your public feed

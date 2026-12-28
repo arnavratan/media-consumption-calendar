@@ -29,9 +29,9 @@
 .mc-day.today .mc-num { color: var(--interactive-accent); font-weight: 700; }
 .mc-plus { opacity: 0; width: 18px; height: 18px; padding: 0; line-height: 1; border-radius: 4px; transition: opacity .15s; }
 .mc-day:hover .mc-plus { opacity: .8; }
-.mc-covers { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fill, min(var(--mc-cover-w, 44px), 100%)); grid-auto-rows: min-content; gap: 3px; align-content: start; justify-content: start; overflow: hidden; }
+.mc-covers { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fill, min(var(--mc-cover-w, 44px), 100%)); grid-auto-rows: min-content; gap: 3px; align-content: start; align-items: end; justify-content: start; overflow: hidden; } /* covers of different shapes stand on one line */
 
-.mc-cover { position: relative; aspect-ratio: 2 / 3; overflow: hidden; border-radius: 3px; background: var(--background-modifier-border); box-shadow: 0 1px 3px rgba(0,0,0,.45); cursor: pointer; transition: transform .15s, box-shadow .15s; }
+.mc-cover { position: relative; aspect-ratio: 1 / var(--mc-hr, 1.5); overflow: hidden; border-radius: 3px; background: var(--background-modifier-border); box-shadow: 0 1px 3px rgba(0,0,0,.45); cursor: pointer; transition: transform .15s, box-shadow .15s; }
 .mc-cover:hover { transform: translateY(-1px) scale(1.04); box-shadow: 0 4px 10px rgba(0,0,0,.55); z-index: 2; }
 .mc-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .mc-nocover { display: flex; flex-direction: column; justify-content: space-between; padding: 3px; background: linear-gradient(160deg, var(--background-secondary-alt), var(--background-modifier-border)); }
@@ -52,7 +52,7 @@
 .mc-card { cursor: pointer; padding: 4px; border-radius: 6px; border: 1px solid transparent; }
 .mc-card:hover { background: var(--background-modifier-hover); }
 .mc-card.sel { border-color: var(--interactive-accent); background: var(--background-modifier-hover); }
-.mc-card .mc-cover { width: 100%; }
+.mc-card .mc-cover { width: 100%; margin-top: calc((var(--mc-top, var(--mc-hr, 1.5)) - var(--mc-hr, 1.5)) * 100%); }
 .mc-card-title { font-size: var(--font-ui-smaller); font-weight: 600; margin-top: 4px; line-height: 1.2; }
 .mc-card-meta { font-size: var(--font-ui-smaller); color: var(--text-faint); }
 .mc-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--background-modifier-border); }
@@ -124,6 +124,7 @@
 .mc-stacked .mc-slot { /* never wider than the day, and a little narrower when others peek out behind it, so no cover is cut off */
   --mc-w: min(var(--mc-cover-w, 44px), max(100cqw - 10px * var(--mc-behind, 0), 60cqw));
   position: relative; flex: 0 0 var(--mc-w); width: var(--mc-w); cursor: pointer;
+  margin-top: calc(var(--mc-w) * (var(--mc-tall, 1.5) - var(--mc-hr, 1.5))); /* shorter shapes stand on the same line as the tallest one that day */
 }
 .mc-stacked .mc-slot:not(:first-child) {
   /* visible strip per card: shrinks as more cards are added so the whole deck fits the day cell */
