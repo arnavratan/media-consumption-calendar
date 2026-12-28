@@ -53,6 +53,11 @@ One row per title, with its logged days listed as `Nov 29, 30 · Dec 1, 2`. Clic
 
 Titles, cast and crew, genres, years, platforms, episodes, details and notes are all searched. Commas combine: `nolan, sci-fi`.
 
+### Letterboxd
+- **Import your diary:** on letterboxd.com open Settings → Data → Export your data, then choose the ZIP under **Settings → Letterboxd**. Films in your diary are added on the days you watched them, rewatches included. The watched list, watchlist, ratings and reviews are left out. Films are looked up on TMDb, and unclear ones are shown for you to pick. Importing again adds only what is new.
+- **Keep it up to date:** add your username, and new diary entries appear by themselves: when Obsidian starts, when you come back to it, and every half hour. There is also a refresh button in the toolbar. A day or rewatch mark you change on Letterboxd follows.
+- Entries you delete here stay deleted, and deleting on Letterboxd removes nothing here. The refresh reads your public feed, which holds only your most recent entries, so use the ZIP for older ones.
+
 ### In your notes
 Show what you logged on a day. The day comes from the block, or else from the note's file name when it contains a date like `2026-12-26`. `today` works too.
 
@@ -94,6 +99,7 @@ Add keys under **Settings → Media Consumption Calendar → Online info**. Keys
 
 - **Calendar:** week start, cover size, covers per day, deck stacking, what dragging to another day does, and the Month in review and On this day panels.
 - **Online info:** keys, fetch info when adding, fetch info for existing entries, retry unmatched titles.
+- **Letterboxd:** import your diary, username, automatic refresh.
 - **Windows:** stills behind titles, frosted windows, window blur and width.
 - **Data:** data file path, reload from file.
 
@@ -111,6 +117,11 @@ Add keys under **Settings → Media Consumption Calendar → Online info**. Keys
 The plugin uses your theme's CSS variables. The detail card and windows are frosted by default; turn **Frosted windows** off for solid panels.
 
 ## Changelog
+
+### 3.2.0
+- Import your Letterboxd diary from its ZIP, and keep it up to date from your public feed
+- Covers are no longer cropped: square, landscape and other odd shapes are shown whole
+- Covers never get wider than their day, so they aren't cut off on phones or in narrow windows
 
 ### 3.1.0
 - Undo after adding, moving, copying, editing and deleting

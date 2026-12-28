@@ -6,7 +6,7 @@ const TYPES = ['Book', 'Movie', 'TV', 'Anime', 'Game', 'Podcast', 'Other']; // a
 const LEGACY_TYPE = { Comic: 'Book', Manga: 'Book' }; // books, comics and manga are one type now; older entries are folded in when the file loads
 const TYPE_LABEL = { Book: 'Books & Comics' };
 const typeLabel = t => TYPE_LABEL[t] || t;
-const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '' };
+const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '', lbxUser: '', lbxAuto: true, lbxSeen: null };
 const SUPPORT_URL = 'https://buymeacoffee.com/arnavratan'; // optional support link shown in settings
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -256,6 +256,10 @@ class Store {
     for (const [id, e] of list) {
       const i = at.get(id), old = i === undefined ? null : next[i], gone = this.deleted[id], u = Math.max(base, ((old && old.u) || 0) + 1, (gone || 0) + 1);
       prev.set(id, { old, gone });
+      const ref = old && old.lbx && old.lbx.n && 'lbx-' + old.lbx.n; // remembered by its Letterboxd number too, so the next refresh doesn't bring it back
+      if (ref && ref !== id && !e) { if (!prev.has(ref)) prev.set(ref, { old: null, gone: this.deleted[ref] }); this.deleted[ref] = u; }
+      const back = e && e.lbx && e.lbx.n && 'lbx-' + e.lbx.n;
+      if (back && back !== id && this.deleted[back]) { if (!prev.has(back)) prev.set(back, { old: null, gone: this.deleted[back] }); delete this.deleted[back]; }
       if (e) { const n = { ...e, id, u }; if (i === undefined) next.push(n); else next[i] = n; delete this.deleted[id]; } else { if (i !== undefined) next[i] = null; this.deleted[id] = u; }
     }
     this.entries = next.filter(Boolean);
@@ -273,7 +277,7 @@ class Store {
     return false;
   }
   async add(e) {
-    const n = normalize({ ...e, id: uid() });
+    const n = normalize({ ...e, id: uid(), lbx: undefined }); // a copy is not the diary entry it was copied from
     if (!n) { new Notice('Entry needs a title and a valid date.'); return null; }
     delete n.order; // new and duplicated entries start unordered, so they sit after any manually ordered ones
     return (await this.apply([[n.id, n]])) ? this.get(n.id) || n : null;
@@ -810,8 +814,8 @@ function coverEl(parent, e, cls) {
   const src = imgUrl(e.coverUrl);
   if (!src) ph();
   else { const img = wrap.createEl('img', { attr: { src, alt: e.title, loading: 'lazy', referrerpolicy: 'no-referrer', draggable: 'false' } }); img.onerror = ph;
-    img.onload = () => { // landscape art (e.g. RAWG): fit it instead of cropping, on a blurred backdrop
-      if (img.naturalWidth > img.naturalHeight * 1.1) { wrap.addClass('mc-land'); wrap.style.setProperty('--mc-bg', `url("${src}")`); }
+    img.onload = () => { // art that isn't poster-shaped (square podcast art, most games, landscape images): shown whole on a blurred backdrop instead of being cropped
+      if (img.naturalHeight && Math.abs(img.naturalWidth / img.naturalHeight / (2 / 3) - 1) > 0.025) { wrap.addClass('mc-land'); wrap.style.setProperty('--mc-bg', `url("${src}")`); }
     };
   }
   return wrap;
@@ -1536,10 +1540,15 @@ class CalView extends ItemView {
     this.selBtn = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Select entries', title: 'Select entries', 'aria-pressed': 'false' } });
     setIcon(this.selBtn, 'check-square');
     this.selBtn.onclick = () => this.setSelecting(!this.selecting);
+    this.lbxBtn = b.createEl('button', { cls: 'mc-icon-btn mc-lbx-btn', attr: { 'aria-label': 'Refresh from Letterboxd', title: 'Refresh from Letterboxd' } });
+    setIcon(this.lbxBtn, 'refresh-cw');
+    this.lbxBtn.onclick = () => this.plugin.lbx.sync(false);
+    this.paintLbx();
     const gear = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Media Calendar settings', title: 'Settings' } });
     setIcon(gear, 'settings');
     gear.onclick = () => this.plugin.openSettings();
   }
+  paintLbx() { if (!this.lbxBtn) return; this.lbxBtn.toggleClass('is-hidden', !this.plugin.lbx.user); this.lbxBtn.toggleClass('is-busy', this.plugin.lbx.busy); }
   /* ── which types are shown ── */
   paintPick() {
     const p = this.plugin, on = TYPES.filter(t => p.shows(t));
@@ -1811,7 +1820,7 @@ class CalView extends ItemView {
     const off = (first.getDay() - (mon ? 1 : 0) + 7) % 7;
     const dim = new Date(this.year, this.month + 1, 0).getDate();
     const weeks = Math.ceil((off + dim) / 7);
-    const grid = g.createDiv({ cls: 'mc-grid mc-body' }); if (this.anim) grid.addClass('mc-arrive'); grid.style.gridTemplateRows = `repeat(${weeks}, minmax(${Math.round(stacked ? cw * 1.5 + 52 : cw * 3 + 34)}px, 1fr))`;
+    const grid = g.createDiv({ cls: 'mc-grid mc-body' }); if (this.anim) grid.addClass('mc-arrive'); const rowH = stacked ? [1.5, 52] : [3, 34]; grid.style.gridTemplateRows = `repeat(${weeks}, minmax(calc(min(${cw}px, 100cqw / 7) * ${rowH[0]} + ${rowH[1]}px), 1fr))`; // covers never get wider than a day, so rows needn't be taller than that
     const map = this.plugin.store.byDate(t => this.plugin.shows(t)), today = fmt(new Date());
     for (let i = 0; i < weeks * 7; i++) {
       const d = new Date(this.year, this.month, 1 - off + i), ds = fmt(d), items = map.get(ds) || [];
@@ -1824,7 +1833,7 @@ class CalView extends ItemView {
       let shown, hidden;
       if (stacked) { // a deck: the first card is in front, the rest peek out behind it
         shown = items.slice(0, max); hidden = items.length - shown.length;
-        covers.style.setProperty('--mc-gaps', String(Math.max(shown.length - 1, 1)));
+        covers.style.setProperty('--mc-gaps', String(Math.max(shown.length - 1, 1))); covers.style.setProperty('--mc-behind', String(Math.max(shown.length - 1, 0)));
       } else { const over = items.length > max; shown = over ? items.slice(0, max - 1) : items; hidden = items.length - shown.length; }
       shown.forEach((e, idx) => {
         const host = stacked ? covers.createDiv({ cls: 'mc-slot' }) : covers; // the slot stays put while its card lifts, so hovering doesn't flicker
@@ -1842,11 +1851,304 @@ class CalView extends ItemView {
   }
 }
 
+/* ───────────── Letterboxd ─────────────
+ * Two ways in, both reading the diary only (never the watched list, watchlist or ratings):
+ *   the ZIP from Letterboxd's settings, for everything so far, and letterboxd.com/<you>/rss/, for the most recent entries.
+ * An entry that belongs to a diary entry carries `lbx`: { n: its number in the feed, c: its link code in the ZIP, d and r: the day and rewatch mark
+ * Letterboxd last gave }. Comparing with d and r means only a change made on Letterboxd moves an entry; what you change here stays.
+ * Nothing is ever sent to Letterboxd, and nothing is removed because it is missing there. */
+
+const LBX_EVERY = 30 * 60 * 1000, LBX_GAP = 15 * 60 * 1000;
+const lbxUserName = s => String(s || '').trim().replace(/^.*letterboxd\.com\//i, '').replace(/^@/, '').split(/[/?#\s]/)[0];
+const lbxTitle = t => norm(t) || String(t || '').trim().toLowerCase();
+/** Is this calendar entry the film f? (TV counts too: a mini-series in the diary can't be told from a film in the ZIP.) */
+const lbxSameFilm = (e, f) => (e.type === 'Movie' || e.type === 'TV') && ((!!f.pid && e.src === f.src && e.pid === f.pid) || (lbxTitle(e.title) === lbxTitle(f.title) && (!e.year || !f.year || Math.abs(e.year - f.year) <= 1)));
+/** "Rewatch" at the front of the details, keeping whatever else is written there. */
+const lbxInfo = (info, again) => [again ? 'Rewatch' : '', ...String(info || '').split(' · ').filter(x => x && x !== 'Rewatch')].filter(Boolean).join(' · ');
+const lbxCount = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many || one + 's'}`;
+
+/** A CSV file as rows of text (quoted fields may hold commas and line breaks). */
+function parseCsv(text) {
+  const rows = []; let row = [], f = '', q = false;
+  const end = () => { row.push(f); f = ''; if (row.some(x => x !== '')) rows.push(row); row = []; };
+  text = String(text || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch !== '"') f += ch; else if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+    else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(f); f = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; end(); }
+    else f += ch;
+  }
+  end();
+  return rows;
+}
+/** The files in a zip that `want` accepts, as { name: text }. */
+async function unzipText(buf, want) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), dec = new TextDecoder(), out = {};
+  let e = buf.length - 22;
+  while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('That is not a ZIP file.');
+  let p = dv.getUint32(e + 16, true);
+  for (let i = 0, n = dv.getUint16(e + 10, true); i < n && p + 46 <= buf.length && dv.getUint32(p, true) === 0x02014b50; i++) {
+    const method = dv.getUint16(p + 10, true), size = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), at = dv.getUint32(p + 42, true);
+    const name = dec.decode(buf.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+    if (!want(name)) continue;
+    const start = at + 30 + dv.getUint16(at + 26, true) + dv.getUint16(at + 28, true), raw = buf.subarray(start, start + size);
+    if (method !== 0 && method !== 8) throw new Error('This ZIP uses a kind of compression that can’t be read here.');
+    if (method === 8 && typeof DecompressionStream === 'undefined') throw new Error('This device can’t open ZIP files. Unpack it and choose diary.csv instead.');
+    out[name] = dec.decode(method === 0 ? raw : await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+  }
+  return out;
+}
+/** diary.csv -> { rows: [{ title, year, date, again, code }], noDate }. Only "Watched Date" is used; "Date" is the day it was typed in. */
+function readDiary(text) {
+  const rows = parseCsv(text), head = (rows.shift() || []).map(h => h.trim().toLowerCase()), col = n => head.indexOf(n);
+  const iN = col('name'), iY = col('year'), iW = col('watched date'), iR = col('rewatch'), iU = col('letterboxd uri'), out = [], times = {};
+  if (iN < 0 || iW < 0) throw new Error('This is not a Letterboxd diary: it has no “Name” and “Watched Date” columns.');
+  let noDate = 0;
+  for (const r of rows) {
+    const title = (r[iN] || '').trim(), date = (r[iW] || '').trim().slice(0, 10), year = parseInt(r[iY], 10) || null;
+    if (!title) continue;
+    if (!DATE_RE.test(date)) { noDate++; continue; }
+    const k = [title, year, date].join('|'), nth = (times[k] = (times[k] || 0) + 1);
+    const code = (String(r[iU] || '').trim().match(/([^/]+)\/?$/) || [])[1] || 'h' + hash(`${k}|${nth}`);
+    out.push({ title, year, date, again: iR >= 0 && /^yes$/i.test((r[iR] || '').trim()), code });
+  }
+  return { rows: out, noDate };
+}
+/** The public feed -> diary entries, oldest first. Lists, and reviews without a day, are left out. */
+function readFeed(xml) {
+  const doc = new DOMParser().parseFromString(String(xml || ''), 'text/xml');
+  if (doc.getElementsByTagName('parsererror').length || !doc.getElementsByTagName('channel').length) throw new Error('Letterboxd did not send a diary feed.');
+  const out = [];
+  for (const it of Array.from(doc.getElementsByTagName('item'))) {
+    const get = tag => { const n = it.getElementsByTagName(tag)[0]; return n ? (n.textContent || '').trim() : ''; };
+    const title = get('letterboxd:filmTitle'), date = get('letterboxd:watchedDate'), num = (get('guid').match(/(\d+)\s*$/) || [])[1]; // the number stays the same when the entry is edited
+    if (!title || !num || !DATE_RE.test(date)) continue;
+    const movie = get('tmdb:movieId'), tv = get('tmdb:tvId'), img = get('description').match(/<img[^>]+src="(https:[^"]+)"/i);
+    out.push({ num, title, date, year: parseInt(get('letterboxd:filmYear'), 10) || null, again: /^yes$/i.test(get('letterboxd:rewatch')), type: !movie && tv ? 'TV' : 'Movie', src: movie ? 'tmdb-movie' : tv ? 'tmdb-tv' : '', pid: movie || tv || '', coverUrl: img ? img[1].replace(/&amp;/g, '&') : '' });
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date) || Number(a.num) - Number(b.num));
+}
+/** An entry not yet tied to a diary entry (key: 'n' for the feed, 'c' for the ZIP) that is this viewing: from the other route, or added by hand. */
+function lbxFind(store, f, key, taken) {
+  return store.entries.find(e => !taken.has(e.id) && !(e.lbx && e.lbx[key]) && (e.date === f.date || (e.lbx && e.lbx.d === f.date)) && lbxSameFilm(e, f));
+}
+
+class LetterboxdFeed {
+  constructor(p) { this.p = p; this.busy = false; this.last = 0; }
+  get user() { return lbxUserName(this.p.settings.lbxUser); }
+  /** At start, every half hour and when you come back to Obsidian; silent unless something changed. */
+  auto() {
+    if (!this.user || this.p.settings.lbxAuto === false || Date.now() - this.last < LBX_GAP) return;
+    this.sync(true).catch(console.error);
+  }
+  async sync(quiet) {
+    const p = this.p, s = p.settings, store = p.store, user = this.user, say = t => { if (!quiet) new Notice(t, 8000); };
+    if (!user) return say('Add your Letterboxd username in the settings first (Letterboxd tab).');
+    if (this.busy) return say('Already checking Letterboxd…');
+    if (!store.file || store.locked) return say('The calendar’s data file isn’t available, so Letterboxd wasn’t checked.');
+    if (store.lastText === null && s.dataSeen === store.file) return say('Your calendar file isn’t on this device yet, so Letterboxd wasn’t checked.'); // still syncing: don't start a new one
+    this.busy = true; this.last = Date.now(); p.paintLbx();
+    try {
+      const r = await requestUrl({ url: `https://letterboxd.com/${enc(user)}/rss/`, throw: false });
+      if (r.status !== 200) throw new Error(r.status === 404 ? `there is no public diary for “${user}”.` : r.status === 403 || r.status === 429 ? 'Letterboxd is refusing requests right now. Try again later.' : `Letterboxd answered ${r.status}.`);
+      const feed = readFeed(r.text), was = s.lbxSeen && s.lbxSeen.user === user && s.lbxSeen.path === store.file ? s.lbxSeen.nums || [] : [], seen = new Set(was);
+      const list = [], taken = new Set(), fresh = []; let added = 0, changed = 0;
+      for (const f of feed) {
+        const id = 'lbx-' + f.num, lbx = { n: f.num, d: f.date, r: f.again };
+        let e = store.entries.find(x => x.lbx && x.lbx.n === f.num) || store.get(id);
+        if (e) {
+          taken.add(e.id);
+          const old = e.lbx || {}, patch = {};
+          if (old.d === f.date && !!old.r === f.again) continue;
+          if (old.d !== f.date) patch.date = f.date;
+          if (!!old.r !== f.again) patch.info = lbxInfo(e.info, f.again);
+          list.push([e.id, store.patched(e.id, { ...patch, lbx: { ...old, ...lbx } })]); changed++;
+          continue;
+        }
+        if ((e = lbxFind(store, f, 'n', taken))) { // came with the ZIP, or was added by hand: tie them together
+          taken.add(e.id);
+          const patch = { lbx: { ...(e.lbx || {}), ...lbx } };
+          if (f.again) patch.info = lbxInfo(e.info, true);
+          if (!e.coverUrl && f.coverUrl) patch.coverUrl = f.coverUrl;
+          if (!e.pid && f.pid) { Object.assign(patch, { src: f.src, pid: f.pid, type: f.type, noMatch: undefined }); if (!e.d) fresh.push(e.id); }
+          list.push([e.id, store.patched(e.id, patch)]);
+          continue;
+        }
+        if (seen.has(f.num) || store.deleted[id]) continue; // you deleted it here
+        list.push([id, normalize({ id, title: f.title, type: f.type, date: f.date, year: f.year, src: f.src, pid: f.pid, coverUrl: f.coverUrl, info: lbxInfo('', f.again), lbx })]);
+        taken.add(id); added++; if (f.pid) fresh.push(id);
+      }
+      if (!(await store.apply(list.filter(x => x[1])))) return;
+      const nums = feed.map(f => f.num);
+      if (nums.join() !== was.join()) { s.lbxSeen = { user, path: store.file, nums }; await p.save(); }
+      if (added || changed) new Notice(`Letterboxd: ${[added ? `${added} added` : '', changed ? `${changed} updated` : ''].filter(Boolean).join(', ')}.`, 6000);
+      else say('Letterboxd: nothing new.');
+      if (fresh.length && s.fetchInfo !== false && s.tmdbKey) for (const id of fresh) await p.enrich(id, true);
+    } catch (e) {
+      console.warn('Media Calendar, Letterboxd:', e);
+      say('Couldn’t check Letterboxd: ' + e.message);
+    } finally { this.busy = false; p.paintLbx(); }
+  }
+}
+
+/** Import a Letterboxd export: choose the ZIP, films are looked up on TMDb, unclear ones are shown, then the diary goes on the calendar. */
+class LetterboxdModal extends Modal {
+  constructor(app, plugin) { super(app); this.plugin = plugin; this.tok = 0; }
+  onOpen() { sizeModal(this, this.plugin); this.modalEl.style.width = 'min(640px, 95vw)'; this.titleEl.setText('Import from Letterboxd'); this.contentEl.addClass('mc-modal', 'mc-lbx'); this.drawPick(); }
+  onClose() { this.tok++; this.contentEl.empty(); }
+  foot() { return this.contentEl.createDiv({ cls: 'mc-foot' }); }
+  drawPick() {
+    const c = this.contentEl; c.empty();
+    const ol = c.createEl('ol');
+    ol.createEl('li', { text: 'On letterboxd.com, open Settings → Data and choose Export your data.' });
+    ol.createEl('li', { text: 'Choose the ZIP it gives you here.' });
+    c.createEl('p', { text: 'Only films in your diary are added, on the days you watched them. Your watched list, watchlist, ratings and reviews are left out.' });
+    const input = c.createEl('input', { type: 'file', attr: { accept: '.zip,.csv' } }); input.style.display = 'none';
+    input.onchange = () => { if (input.files && input.files[0]) this.read(input.files[0]); };
+    this.status = c.createDiv({ cls: 'mc-status' });
+    const foot = this.foot(); foot.createDiv({ cls: 'mc-grow' });
+    foot.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    foot.createEl('button', { text: 'Choose file…', cls: 'mod-cta' }).onclick = () => input.click();
+  }
+  async read(file) {
+    const tok = this.tok; this.status.setText('Reading…');
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer()), isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+      let diary, profile = '';
+      if (isZip) {
+        const base = n => n.split('/').pop().toLowerCase(), files = await unzipText(buf, n => /^(diary|profile)\.csv$/.test(base(n)) && !/(^|\/)(deleted|orphaned|likes|lists)\//i.test(n)); // the export repeats diary.csv in those folders
+        for (const [n, t] of Object.entries(files)) if (base(n) === 'diary.csv') diary = t; else profile = t;
+        if (diary === undefined) throw new Error('There is no diary.csv in this ZIP. Choose the one you exported from Letterboxd.');
+      } else diary = new TextDecoder().decode(buf);
+      const d = readDiary(diary);
+      if (tok !== this.tok) return;
+      if (!d.rows.length) throw new Error('This diary has no films with a watched date.');
+      this.noDate = d.noDate; this.name = '';
+      const pr = parseCsv(profile), iu = (pr[0] || []).findIndex(h => h.trim().toLowerCase() === 'username'); // only the username is read
+      if (iu >= 0 && pr[1]) this.name = lbxUserName(pr[1][iu]);
+      this.plan(d.rows); this.drawSummary();
+    } catch (e) { if (tok === this.tok) this.status.setText((e && e.message) || 'That file could not be read.'); }
+  }
+  /** Sorts the diary into what is new, what the calendar has, and what was deleted here. */
+  plan(rows) {
+    const store = this.plugin.store, byCode = new Map(store.entries.filter(e => e.lbx && e.lbx.c).map(e => [e.lbx.c, e])), taken = new Set([...byCode.values()].map(e => e.id));
+    this.fresh = []; this.binned = []; this.links = []; this.edits = []; this.have = 0;
+    for (const r of rows) {
+      let e = byCode.get(r.code);
+      if (e) {
+        this.have++;
+        if (!e.lbx.n && (e.lbx.d !== r.date || !!e.lbx.r !== r.again)) this.edits.push([e.id, r]); // edited on Letterboxd since the last import (the feed knows better when it follows this entry)
+      } else if ((e = lbxFind(store, r, 'c', taken))) { taken.add(e.id); this.have++; this.links.push([e.id, r]); }
+      else (store.deleted['lbx-' + r.code] ? this.binned : this.fresh).push(r);
+    }
+  }
+  drawSummary() {
+    const c = this.contentEl, s = this.plugin.settings, n = this.fresh.length; c.empty();
+    c.createEl('p', { text: n ? `${lbxCount(n, 'diary entry', 'diary entries')} to add${this.have ? `; ${this.have.toLocaleString()} already on your calendar` : ''}.` : `Nothing new: ${lbxCount(this.have, 'diary entry is', 'diary entries are')} already on your calendar.` });
+    if (this.edits.length) c.createEl('p', { text: `${lbxCount(this.edits.length, 'entry', 'entries')} changed on Letterboxd will be updated.` });
+    if (this.noDate) c.createEl('p', { text: `${lbxCount(this.noDate, 'row has', 'rows have')} no watched date and will be left out.` });
+    const tick = (text, on, fn) => { const l = c.createEl('label', { cls: 'mc-check' }), b = l.createEl('input', { type: 'checkbox' }); b.checked = on; b.onchange = () => fn(b.checked); l.createSpan({ text }); };
+    this.back = false; this.follow = false;
+    let go; const paint = () => { const k = n + (this.back ? this.binned.length : 0); go.setText(k ? 'Find films' : 'Done'); };
+    if (this.binned.length) tick(`Also bring back ${lbxCount(this.binned.length, 'entry', 'entries')} you deleted here`, false, v => { this.back = v; paint(); });
+    if (this.name && !lbxUserName(s.lbxUser)) { this.follow = true; tick(`Keep the calendar up to date from letterboxd.com/${this.name}`, true, v => { this.follow = v; }); }
+    if (!s.tmdbKey && n) c.createEl('p', { cls: 'mc-lbx-warn', text: 'There is no TMDb key in the settings, so films are added without covers. You can add a key first, or fetch the info afterwards.' });
+    const foot = this.foot(); foot.createDiv({ cls: 'mc-grow' });
+    foot.createEl('button', { text: 'Back' }).onclick = () => this.drawPick();
+    go = foot.createEl('button', { cls: 'mod-cta' }); paint();
+    go.onclick = () => this.match();
+  }
+  /** Looks each film up once. The same title and year is taken as it is; anything else is shown. */
+  async match() {
+    const s = this.plugin.settings, store = this.plugin.store, c = this.contentEl, tok = ++this.tok, films = new Map();
+    this.rows = this.back ? this.fresh.concat(this.binned) : this.fresh;
+    for (const r of this.rows) {
+      const k = lbxTitle(r.title) + '|' + (r.year || '');
+      if (!films.has(k)) films.set(k, { title: r.title, year: r.year, pick: null, cands: [], state: 'none' });
+      r.film = films.get(k);
+    }
+    this.films = [...films.values()];
+    const todo = [];
+    for (const f of this.films) { // already on the calendar on another day: the same match
+      const e = store.entries.find(x => x.type === 'Movie' && x.pid && x.year === f.year && lbxTitle(x.title) === lbxTitle(f.title));
+      if (e) { f.pick = { src: e.src, pid: e.pid, title: e.title, year: e.year, type: e.type, coverUrl: e.customCover ? '' : e.coverUrl, d: e.d }; f.state = 'ok'; } else todo.push(f);
+    }
+    if (!s.tmdbKey || !todo.length) return this.films.some(f => f.state === 'review') ? this.drawReview() : this.finish();
+    c.empty();
+    const total = todo.length, label = c.createDiv({ cls: 'mc-status', text: `Looking up films… 0 of ${total.toLocaleString()}` }), bar = c.createDiv({ cls: 'mc-lbx-bar' }).createDiv();
+    const foot = this.foot(); foot.createDiv({ cls: 'mc-grow' }); foot.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    let done = 0, errs = 0, why = '';
+    const one = async f => {
+      let list = await tmdb(s, f.title, 'movie', f.year || 0);
+      if (!list.length && f.year) list = await tmdb(s, f.title, 'movie', 0);
+      const near = r => (!f.year || !r.year ? 1 : Math.abs(r.year - f.year));
+      list = list.map(r => [r, sim(r.title, f.title) * 100 - Math.min(near(r), 10) * 5]).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+      const top = list[0]; if (!top) return;
+      f.cands = list.slice(0, 4);
+      const same = lbxTitle(top.title) === lbxTitle(f.title);
+      f.state = same && (!f.year || top.year === f.year) ? 'ok' : 'review';
+      if (f.state === 'ok' || (same && near(top) <= 1)) f.pick = top; // a year apart: picked for you, but shown
+    };
+    const queue = todo.slice(), worker = async () => {
+      while (queue.length && tok === this.tok) {
+        const f = queue.shift();
+        try { await one(f); } catch (e) { errs++; why = why || e.message; }
+        done++; label.setText(`Looking up films… ${done.toLocaleString()} of ${total.toLocaleString()}`); bar.style.width = `${Math.round((done / total) * 100)}%`;
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    if (tok !== this.tok) return;
+    if (errs > total / 2) { new Notice(`Couldn’t look films up: ${why}`, 9000); this.drawSummary(); return; }
+    if (this.films.some(f => f.state !== 'ok')) this.drawReview(); else this.finish();
+  }
+  drawReview() {
+    const c = this.contentEl, rev = this.films.filter(f => f.state === 'review'), none = this.films.filter(f => f.state === 'none'), nm = f => (f.year ? `${f.title} (${f.year})` : f.title); c.empty();
+    if (rev.length) {
+      c.createEl('p', { text: `${lbxCount(rev.length, 'film needs', 'films need')} a quick look. Click the right one. A film with nothing chosen is added without a cover, and you can use Change match on it later.` });
+      const list = c.createDiv({ cls: 'mc-lbx-list' });
+      for (const f of rev) {
+        const row = list.createDiv({ cls: 'mc-lbx-row' }); row.createDiv({ text: nm(f) });
+        const opts = row.createDiv({ cls: 'mc-lbx-opts' }), btns = f.cands.map(r => { const b = opts.createEl('button', { text: nm(r) }); b.onclick = () => { f.pick = f.pick === r ? null : r; paint(); }; return [b, r]; });
+        const paint = () => btns.forEach(([b, r]) => { b.toggleClass('is-on', f.pick === r); b.setAttr('aria-pressed', String(f.pick === r)); });
+        paint();
+      }
+    }
+    if (none.length) { const d = c.createEl('details'); d.createEl('summary', { text: `Not found: ${none.length.toLocaleString()} (added without a cover)` }); d.createEl('p', { text: none.map(nm).join(' · ') }); }
+    const foot = this.foot(); foot.createDiv({ cls: 'mc-grow' });
+    foot.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    foot.createEl('button', { text: `Add ${lbxCount(this.rows.length, 'entry', 'entries')}`, cls: 'mod-cta' }).onclick = () => this.finish();
+  }
+  async finish() {
+    if (this.saving) return; this.saving = true;
+    const p = this.plugin, store = p.store, s = p.settings, list = [], olds = [], ids = [];
+    const old = id => { const e = store.get(id); if (e) olds.push([id, e]); return e; };
+    for (const [id, r] of this.links) { const e = old(id); if (e) list.push([id, store.patched(id, { lbx: { d: r.date, r: r.again, ...(e.lbx || {}), c: r.code }, ...(r.again ? { info: lbxInfo(e.info, true) } : {}) })]); }
+    for (const [id, r] of this.edits) { const e = old(id); if (e) list.push([id, store.patched(id, { ...(e.lbx.d !== r.date ? { date: r.date } : {}), ...(!!e.lbx.r !== r.again ? { info: lbxInfo(e.info, r.again) } : {}), lbx: { ...e.lbx, d: r.date, r: r.again } })]); }
+    for (const r of this.rows || []) {
+      const m = r.film.pick || {}, id = 'lbx-' + r.code; if (store.get(id)) continue;
+      const n = normalize({ id, title: m.title || r.title, type: 'Movie', date: r.date, year: m.year || r.year, src: m.src, pid: m.pid, coverUrl: m.coverUrl, d: m.d, info: lbxInfo('', r.again), lbx: { c: r.code, d: r.date, r: r.again } });
+      if (n) { list.push([id, n]); ids.push(id); }
+    }
+    if (!(await store.apply(list))) { this.saving = false; return; }
+    const text = [ids.length ? `${lbxCount(ids.length, 'diary entry', 'diary entries')} added` : '', this.edits.length ? `${this.edits.length} updated` : ''].filter(Boolean).join(', ');
+    if (text) toast(`Letterboxd: ${text}.`, () => store.apply(ids.map(id => [id, null]).concat(olds)), 30000); else new Notice('Letterboxd: nothing new.');
+    if (this.follow) { s.lbxUser = this.name; s.lbxAuto = true; await p.save(); p.paintLbx(); }
+    this.close();
+    if (ids.length && s.tmdbKey && s.fetchInfo !== false) await p.enrichAll(false, new Set(ids)); // before the feed, which looks up what is left
+    if (this.follow) await p.lbx.sync(true);
+  }
+}
+
 /* ───────────── settings + plugin ───────────── */
 
 const SETTING_TABS = [
   ['look', 'Calendar', 'calendar-days'],
   ['online', 'Online info', 'globe'],
+  ['letterboxd', 'Letterboxd', 'film'],
   ['windows', 'Windows', 'app-window'],
   ['data', 'Data', 'database'],
 ];
@@ -1882,7 +2184,7 @@ class SettingsTab extends PluginSettingTab {
   paint() {
     this.strip.querySelectorAll('.mc-set-tab').forEach(b => { const on = b._k === this.tab; b.toggleClass('is-active', on); b.setAttr('aria-selected', String(on)); b.setAttr('tabindex', on ? '0' : '-1'); });
     this.bodyEl.empty();
-    const draw = { look: this.tabLook, online: this.tabOnline, windows: this.tabWindows, data: this.tabData }[this.tab] || this.tabLook;
+    const draw = { look: this.tabLook, online: this.tabOnline, letterboxd: this.tabLetterboxd, windows: this.tabWindows, data: this.tabData }[this.tab] || this.tabLook;
     try { draw.call(this, this.bodyEl); } catch (err) { // one tab failing never leaves the page dead
       console.error('Media Calendar settings:', err);
       this.bodyEl.empty();
@@ -1943,6 +2245,20 @@ class SettingsTab extends PluginSettingTab {
       .addButton(b => b.setButtonText('Retry').onClick(async () => { await p.enrichAll(true); this.paint(); }));
   }
 
+  tabLetterboxd(c) {
+    const p = this.plugin;
+    this.head(c, 'Import your diary', 'Adds the films in your Letterboxd diary on the days you watched them. The watched list, watchlist, ratings and reviews are left out. Importing again adds only what is new.');
+    new Setting(c).setName('Import a Letterboxd export').setDesc('On letterboxd.com, open Settings → Data → Export your data, then choose the ZIP here.')
+      .addButton(b => b.setButtonText('Choose file…').setCta().onClick(() => new LetterboxdModal(p.app, p).open()));
+    this.head(c, 'Keep it up to date', 'Reads your public Letterboxd feed, which holds your most recent diary entries. New ones are added, and a changed day or rewatch mark follows. Entries you delete here stay deleted, and deleting on Letterboxd removes nothing here.');
+    new Setting(c).setName('Letterboxd username').setDesc('Your diary has to be public.')
+      .addText(t => t.setPlaceholder('username').setValue(p.settings.lbxUser || '').onChange(async v => { p.settings.lbxUser = lbxUserName(v); await p.save(); p.paintLbx(); }));
+    new Setting(c).setName('Refresh automatically').setDesc('When Obsidian starts, when you come back to it, and every half hour.')
+      .addToggle(t => t.setValue(p.settings.lbxAuto !== false).onChange(async v => { p.settings.lbxAuto = v; await p.save(); }));
+    new Setting(c).setName('Refresh now').setDesc('Also a button in the calendar’s toolbar, and a command.')
+      .addButton(b => b.setButtonText('Refresh').onClick(() => p.lbx.sync(false)));
+  }
+
   tabWindows(c) {
     const p = this.plugin;
     this.head(c, 'Details card');
@@ -1979,18 +2295,26 @@ module.exports = class MediaCalendarPlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
     GLASS_BLUR = Number.isFinite(+this.settings.modalBlur) ? +this.settings.modalBlur : DEFAULTS.modalBlur;
     this.store = new Store(this);
+    this.lbx = new LetterboxdFeed(this);
     this.registerView(VIEW_TYPE, leaf => new CalView(leaf, this));
     this.addRibbonIcon('calendar-days', 'Open Media Calendar', () => this.openView());
     this.addCommand({ id: 'open', name: 'Open calendar', callback: () => this.openView() });
     this.addCommand({ id: 'quick-add', name: 'Quick add media for today', callback: () => new AddModal(this.app, this, fmt(new Date())).open() });
     this.addCommand({ id: 'reload', name: 'Reload data from file', callback: () => this.store.load(true) });
     this.addCommand({ id: 'fetch-info', name: 'Fetch info for entries that have none', callback: () => this.enrichAll(false) });
+    this.addCommand({ id: 'letterboxd-refresh', name: 'Refresh from Letterboxd', callback: () => this.lbx.sync(false) });
+    this.addCommand({ id: 'letterboxd-import', name: 'Import a Letterboxd export', callback: () => new LetterboxdModal(this.app, this).open() });
     this.addSettingTab(new SettingsTab(this.app, this));
     for (const ev of ['modify', 'create']) this.registerEvent(this.app.vault.on(ev, f => { if (this.store.file && f.path === this.store.file) this.store.load(); })); // our own saves are recognised and skipped
     try { this.registerMarkdownCodeBlockProcessor('media-calendar', (src, el, ctx) => { ctx.addChild(new DayBlock(el, this, src, ctx.sourcePath)); }); } catch (e) { console.error('Media Calendar: the media-calendar block is not available.', e); }
     this.applyLook();
-    this.app.workspace.onLayoutReady(() => this.store.load());
+    this.app.workspace.onLayoutReady(async () => {
+      await this.store.load(); this.lbx.auto();
+      this.registerInterval(window.setInterval(() => this.lbx.auto(), LBX_EVERY));
+      this.registerDomEvent(window, 'focus', () => this.lbx.auto());
+    });
   }
+  paintLbx() { for (const l of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (l.view && l.view.paintLbx) l.view.paintLbx(); }
   onunload() { document.body.classList.remove('mc-no-frost'); }
   applyLook() { document.body.classList.toggle('mc-no-frost', this.settings.frosted === false); }
   save() { return this.saveData(this.settings); }
@@ -2055,17 +2379,17 @@ module.exports = class MediaCalendarPlugin extends Plugin {
     } catch (err) { new Notice('Couldn’t fetch info: ' + err.message); } finally { note.hide(); }
   }
   /** Fills in info for every entry that has none. Each distinct title is looked up once and shared by all the days it is logged on. */
-  async enrichAll(force) {
+  async enrichAll(force, only) { // only: a Set of entry ids
     if (this.bulk) { new Notice('Already fetching info…'); return; }
     const s = this.settings, groups = new Map();
     for (const e of this.store.entries) {
-      if (e.d || NO_INFO.has(e.type) || (e.noMatch && !force)) continue;
+      if ((only && !only.has(e.id)) || e.d || NO_INFO.has(e.type) || (e.noMatch && !force)) continue;
       const k = e.src && e.pid ? `${e.src}|${e.pid}` : `${e.type}|${norm(e.title)}|${e.year || ''}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(e);
     }
     const queue = [...groups.values()], total = queue.length;
-    if (!total) { new Notice('Every entry already has its info.'); return; }
+    if (!total) { if (!only) new Notice('Every entry already has its info.'); return; }
     this.bulk = true;
     const note = new Notice(`Fetching info… 0/${total}`, 0);
     let done = 0, ok = 0, miss = 0, failMsg = '';

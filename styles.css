@@ -16,6 +16,7 @@
 .mc-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .mc-head { border-bottom: 1px solid var(--background-modifier-border); }
 .mc-head div { padding: 5px 8px; font-size: var(--font-ui-smaller); color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
+.mc-cal { container-type: inline-size; } /* lets the rows' height follow the width of a day */
 .mc-body { flex: 1 0 auto; }
 .mc-size { width: 90px; }
 .mc-day { position: relative; display: flex; flex-direction: column; min-height: 0; padding: 4px; border-right: 1px solid var(--background-modifier-border); border-bottom: 1px solid var(--background-modifier-border); cursor: pointer; overflow: hidden; transition: background .15s; }
@@ -28,7 +29,7 @@
 .mc-day.today .mc-num { color: var(--interactive-accent); font-weight: 700; }
 .mc-plus { opacity: 0; width: 18px; height: 18px; padding: 0; line-height: 1; border-radius: 4px; transition: opacity .15s; }
 .mc-day:hover .mc-plus { opacity: .8; }
-.mc-covers { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fill, var(--mc-cover-w, 44px)); grid-auto-rows: min-content; gap: 3px; align-content: start; justify-content: start; overflow: hidden; }
+.mc-covers { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fill, min(var(--mc-cover-w, 44px), 100%)); grid-auto-rows: min-content; gap: 3px; align-content: start; justify-content: start; overflow: hidden; }
 
 .mc-cover { position: relative; aspect-ratio: 2 / 3; overflow: hidden; border-radius: 3px; background: var(--background-modifier-border); box-shadow: 0 1px 3px rgba(0,0,0,.45); cursor: pointer; transition: transform .15s, box-shadow .15s; }
 .mc-cover:hover { transform: translateY(-1px) scale(1.04); box-shadow: 0 4px 10px rgba(0,0,0,.55); z-index: 2; }
@@ -36,7 +37,7 @@
 .mc-nocover { display: flex; flex-direction: column; justify-content: space-between; padding: 3px; background: linear-gradient(160deg, var(--background-secondary-alt), var(--background-modifier-border)); }
 .mc-ph-title { font-size: 8px; line-height: 1.1; color: var(--text-normal); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; }
 .mc-ph-type { font-size: 7px; color: var(--text-faint); text-transform: uppercase; }
-.mc-more { width: var(--mc-cover-w, 44px); aspect-ratio: 2 / 3; display: flex; align-items: center; justify-content: center; border: 1px dashed var(--background-modifier-border-hover); border-radius: 3px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.mc-more { width: min(var(--mc-cover-w, 44px), 100%); aspect-ratio: 2 / 3; display: flex; align-items: center; justify-content: center; border: 1px dashed var(--background-modifier-border-hover); border-radius: 3px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
 .mc-mini { width: 26px; flex: none; }
 
 .modal.mc-modal-el { max-width: 95vw; resize: both; overflow: auto; }
@@ -120,11 +121,13 @@
   display: flex; flex-wrap: nowrap; align-items: flex-start; justify-content: flex-start;
   gap: 0; padding: 9px 2px 2px;           /* top padding leaves room for a lifted card */
 }
-.mc-stacked .mc-slot { position: relative; flex: 0 0 var(--mc-cover-w, 44px); width: var(--mc-cover-w, 44px); cursor: pointer; }
+.mc-stacked .mc-slot { /* never wider than the day, and a little narrower when others peek out behind it, so no cover is cut off */
+  --mc-w: min(var(--mc-cover-w, 44px), max(100cqw - 10px * var(--mc-behind, 0), 60cqw));
+  position: relative; flex: 0 0 var(--mc-w); width: var(--mc-w); cursor: pointer;
+}
 .mc-stacked .mc-slot:not(:first-child) {
-  margin-left: calc(var(--mc-cover-w, 44px) * -0.5);   /* fallback if container units aren't supported */
   /* visible strip per card: shrinks as more cards are added so the whole deck fits the day cell */
-  margin-left: calc(clamp(10px, (100cqw - var(--mc-cover-w, 44px)) / var(--mc-gaps, 1), var(--mc-cover-w, 44px) * 0.6) - var(--mc-cover-w, 44px));
+  margin-left: calc(clamp(3px, (100cqw - var(--mc-w)) / var(--mc-gaps, 1), var(--mc-w) * 0.6) - var(--mc-w));
 }
 .mc-stacked .mc-slot .mc-cover { width: 100%; transition: transform .18s ease, box-shadow .18s ease; }
 @media (hover: hover) {                    /* no sticky "lift" on touch screens */
@@ -443,3 +446,19 @@ body.is-phone .mc-typepick { flex: 0 1 auto; min-width: 0; }
 body.is-phone .mc-typelist .mc-check { min-height: 28px; }
 body.is-phone button.mc-ep { height: 38px; }
 body.is-phone .mc-selbar .mc-grow { flex: 1 0 100%; }
+
+/* ── Letterboxd ── */
+.mc-lbx-btn.is-hidden { display: none; }
+.mc-lbx-btn.is-busy svg { animation: mc-spin 1s linear infinite; }
+@keyframes mc-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .mc-lbx-btn.is-busy svg { animation: none; opacity: .5; } }
+.mc-lbx p, .mc-lbx ol { margin: 0 0 10px; }
+.mc-lbx .mc-check { display: flex; margin: 0 0 10px; }
+.mc-lbx-warn { color: var(--text-warning, var(--text-muted)); }
+.mc-lbx-bar { height: 6px; border-radius: 999px; background: var(--background-modifier-border); overflow: hidden; }
+.mc-lbx-bar > div { height: 100%; width: 0; background: var(--interactive-accent); transition: width .15s; }
+.mc-lbx-list { max-height: 50vh; overflow: auto; }
+.mc-lbx-row { padding: 8px 0; border-top: 1px solid var(--background-modifier-border); }
+.mc-lbx-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.mc-lbx-opts button { height: auto; min-height: 28px; white-space: normal; text-align: left; }
+.mc-lbx-opts button.is-on { background: var(--interactive-accent); color: var(--text-on-accent); }
