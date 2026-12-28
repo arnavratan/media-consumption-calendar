@@ -1,12 +1,12 @@
 'use strict';
-const { Plugin, ItemView, Modal, Menu, Notice, PluginSettingTab, Setting, FuzzySuggestModal, Platform, setIcon, requestUrl, normalizePath } = require('obsidian');
+const { Plugin, ItemView, Modal, Menu, Notice, PluginSettingTab, Setting, FuzzySuggestModal, MarkdownRenderChild, Platform, setIcon, requestUrl, normalizePath } = require('obsidian');
 
 const VIEW_TYPE = 'media-calendar-view';
 const TYPES = ['Book', 'Movie', 'TV', 'Anime', 'Game', 'Podcast', 'Other']; // add new categories here
 const LEGACY_TYPE = { Comic: 'Book', Manga: 'Book' }; // books, comics and manga are one type now; older entries are folded in when the file loads
 const TYPE_LABEL = { Book: 'Books & Comics' };
 const typeLabel = t => TYPE_LABEL[t] || t;
-const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone };
+const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '' };
 const SUPPORT_URL = 'https://buymeacoffee.com/arnavratan'; // optional support link shown in settings
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -78,6 +78,10 @@ function normalize(r) {
     pid: r.pid != null ? String(r.pid) : '',
     still: typeof r.still === 'string' ? r.still.trim() : '',
     d: r.d && typeof r.d === 'object' && !Array.isArray(r.d) ? r.d : undefined,
+    platform: typeof r.platform === 'string' ? r.platform.trim() : '',
+    note: typeof r.note === 'string' ? r.note.trim() : '',
+    eps: normEps(r.eps),
+    u: Number.isFinite(r.u) && r.u > 0 ? r.u : 0, // when it was last changed
   };
 }
 
@@ -89,103 +93,217 @@ const stackSort = (a, b) => {
   return a.order - b.order;
 };
 
-class Store {
-  constructor(p) { this.p = p; this.subs = new Set(); this.selfWrite = false; this.backedUp = false; this.reset(); }
-  reset() { this.entries = []; this.unparsed = []; this.extra = {}; this.locked = false; }
-  on(fn) { this.subs.add(fn); return () => this.subs.delete(fn); }
-  emit() { this.subs.forEach(f => { try { f(); } catch (e) { console.error(e); } }); }
-  get path() { return normalizePath((this.p.settings.dataPath || '').trim() || DEFAULTS.dataPath); }
+/** Seasons and episodes watched: { "2": [5, 6, 7] }. Anything else is dropped. */
+function normEps(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return undefined;
+  const out = {};
+  for (const [s, list] of Object.entries(x)) {
+    if (!/^\d+$/.test(s) || !Array.isArray(list)) continue;
+    const n = [...new Set(list.map(Number).filter(v => Number.isInteger(v) && v > 0))].sort((a, b) => a - b);
+    if (n.length) out[s] = n;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+const epsCount = eps => Object.values(eps || {}).reduce((n, l) => n + l.length, 0);
+/** { 2: [5, 6, 7, 9] } -> "S2 E5–7, E9" */
+function epsLabel(eps) {
+  const parts = [];
+  for (const [s, list] of Object.entries(eps || {}).sort((a, b) => a[0] - b[0])) {
+    const n = [...new Set(list)].sort((a, b) => a - b), runs = [];
+    if (!n.length) continue;
+    let a = n[0], b = a;
+    for (let i = 1; i <= n.length; i++) {
+      if (n[i] === b + 1) { b = n[i]; continue; }
+      runs.push(a === b ? `E${a}` : `E${a}–${b}`);
+      a = b = n[i];
+    }
+    parts.push(`S${s} ${runs.join(', ')}`);
+  }
+  return parts.join(' · ');
+}
+function hash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(36); }
+const TOMB_MS = 365 * 86400000; // how long a deletion is remembered, so a device that was offline doesn't bring the entry back
 
-  async load() {
+/**
+ * The calendar's entries, in one JSON file.
+ * Every entry carries the time it was last changed (`u`) and deletions are remembered (`deleted`), so when another device has written the file,
+ * both sets of changes are combined entry by entry instead of one file replacing the other. All reading and writing goes through one queue.
+ */
+class Store {
+  constructor(p) {
+    this.p = p; this.subs = new Set(); this.q = Promise.resolve(); this.lastU = 0; this.backedUp = new Set();
+    this.file = ''; this.lastText = null; this.lastBad = 0; this.copied = '';
+    this.entries = []; this.unparsed = []; this.extra = {}; this.deleted = {}; this.locked = false;
+  }
+  on(fn) { this.subs.add(fn); return () => this.subs.delete(fn); }
+  emit() { [...this.subs].forEach(f => { try { f(); } catch (e) { console.error(e); } }); }
+  get path() { return normalizePath((this.p.settings.dataPath || '').trim() || DEFAULTS.dataPath); }
+  get(id) { return this.entries.find(x => x.id === id); }
+  io(fn) { const r = this.q.then(fn); this.q = r.catch(e => console.error('Media Calendar:', e)); return r; }
+
+  /* ── reading ── */
+  /** The file as { text, data }, or null when it isn't there. A file caught half-written by a sync service is tried again. */
+  async readDisk(path) {
     const a = this.p.app.vault.adapter;
-    this.reset();
-    try {
-      if (!(await a.exists(this.path))) {
-        await this.save(); // first run: create an empty database
-      } else {
-        const raw = await a.read(this.path);
-        let data;
-        try { data = JSON.parse(raw); } catch (e) {
-          const bak = this.path.replace(/\.json$/i, '') + `.corrupt-${Date.now()}.json`;
-          await a.write(bak, raw);
-          this.locked = true;
-          new Notice(`Media Calendar: ${this.path} is not valid JSON. A copy was saved to ${bak}. Saving is disabled until the file is fixed; then run "Media Calendar: Reload data".`, 15000);
-          this.emit(); return;
-        }
+    for (let attempt = 0; ; attempt++) {
+      if (!(await a.exists(path))) return null;
+      const text = await a.read(path);
+      try {
+        let data = JSON.parse(text);
         if (Array.isArray(data)) data = { entries: data };
-        const { entries, unparsed, ...extra } = data || {};
-        this.extra = extra;
-        this.unparsed = Array.isArray(unparsed) ? unparsed : [];
-        let bad = 0;
-        for (const r of (Array.isArray(entries) ? entries : [])) {
-          const n = normalize(r);
-          if (n) this.entries.push(n); else { this.unparsed.push(r); bad++; }
-        }
-        if (bad) new Notice(`Media Calendar: ${bad} malformed entr${bad === 1 ? 'y was' : 'ies were'} set aside under "unparsed" in the JSON (nothing was deleted).`, 8000);
+        if (!data || typeof data !== 'object') throw new Error('not a list of entries');
+        return { text, data };
+      } catch (e) {
+        if (attempt < 2) { await new Promise(res => window.setTimeout(res, 400)); continue; }
+        const err = new Error(e.message); err.raw = text; throw err;
       }
-    } catch (e) {
-      console.error(e); this.locked = true;
-      new Notice('Media Calendar: could not read the data file — ' + e.message, 10000);
+    }
+  }
+  /** The file can't be used: keep what is on screen, stop saving, and keep a copy of a broken file. */
+  async fail(e, path) {
+    console.error(e); this.locked = true;
+    if (e.raw === undefined) { new Notice('Media Calendar: could not read the data file, so saving is off. ' + e.message, 10000); return; }
+    let where = '';
+    if (e.raw.trim() && this.copied !== e.raw) {
+      const bak = path.replace(/\.json$/i, '') + `.corrupt-${Date.now()}.json`;
+      try { await this.p.app.vault.adapter.write(bak, e.raw); this.copied = e.raw; where = ` A copy was saved to ${bak}.`; } catch (err) { console.error(err); }
+    }
+    new Notice(`Media Calendar: ${path} is not valid JSON.${where} Saving is off until the file is fixed; then run “Reload data from file”.`, 15000);
+  }
+  /** Combines the file's contents with these entries: the later change of each entry wins. Returns true when the file lacks something. */
+  mergeIn(data, mem, memDel) {
+    const { entries, unparsed, deleted, ...extra } = data, diskDel = deleted && typeof deleted === 'object' && !Array.isArray(deleted) ? deleted : {};
+    const cutoff = Date.now() - TOMB_MS, del = {};
+    let stale = false, bad = 0;
+    for (const src of [diskDel, memDel]) for (const [id, u] of Object.entries(src)) if (Number(u) > cutoff && !(del[id] >= u)) del[id] = Number(u);
+    for (const id of Object.keys(del)) if (diskDel[id] !== del[id]) stale = true;
+    const mine = new Map(mem.map(e => [e.id, e])), used = new Set(), out = [], aside = Array.isArray(unparsed) ? [...unparsed] : [];
+    for (const r of Array.isArray(entries) ? entries : []) {
+      const n = normalize(r);
+      if (!n) { aside.push(r); bad++; continue; }
+      if (!(typeof r.id === 'string' && r.id)) n.id = 'm-' + hash([n.type, n.title, n.date, n.info].join('|')); // no id (written by hand): the same one every time it is read
+      if (used.has(n.id)) { let k = 2; while (used.has(`${n.id}-${k}`)) k++; n.id = `${n.id}-${k}`; }
+      used.add(n.id);
+      const m = mine.get(n.id), win = m && m.u > n.u ? m : n;
+      if (win === m) stale = true;
+      if (del[win.id] >= win.u) { stale = true; continue; }
+      delete del[win.id];
+      out.push(win);
+    }
+    for (const m of mem) if (!used.has(m.id) && !(del[m.id] >= m.u)) { delete del[m.id]; out.push(m); stale = true; } // added here, not in the file yet
+    this.entries = out; this.unparsed = aside; this.extra = extra; this.deleted = del;
+    if (bad && bad !== this.lastBad) new Notice(`Media Calendar: ${bad} malformed entr${bad === 1 ? 'y was' : 'ies were'} set aside under "unparsed" in the JSON (nothing was deleted).`, 8000);
+    this.lastBad = bad;
+    return stale;
+  }
+  /** Reads the file and combines it with what is on screen. fresh: take the file exactly as it is (after editing it by hand, or for another file). */
+  load(fresh) { return this.io(() => this.pull(!!fresh)); }
+  async pull(fresh) {
+    const t0 = Date.now(), path = this.path, s = this.p.settings;
+    if (this.file && this.file !== path) fresh = true;
+    let disk;
+    try { disk = await this.readDisk(path); } catch (e) { await this.fail(e, path); this.emit(); return false; }
+    if (disk && !fresh && !this.locked && disk.text === this.lastText) return true; // our own save
+    const recent = u => !fresh || u >= t0; // what was changed while the file was being read is never dropped
+    const mem = this.entries.filter(e => recent(e.u)), del = Object.fromEntries(Object.entries(this.deleted).filter(([, u]) => recent(u)));
+    this.file = path; this.locked = false;
+    if (!disk) { // nothing is written until there is something to save: the real file may still be on its way from another device
+      this.entries = mem; this.deleted = del; this.unparsed = []; this.extra = {}; this.lastText = null;
+      if (s.dataSeen === path) new Notice(`Media Calendar: ${path} isn’t on this device. If your vault is still syncing, your entries appear when it arrives.`, 10000);
+      this.emit(); return true;
+    }
+    const stale = this.mergeIn(disk.data, mem, del);
+    this.lastText = disk.text;
+    this.emit();
+    if (s.dataSeen !== path) { s.dataSeen = path; this.p.save().catch(console.error); }
+    if (stale && !fresh) { try { await this.put(path, disk); } catch (e) { console.error(e); new Notice('Media Calendar: could not save. ' + e.message, 10000); } }
+    return true;
+  }
+
+  /* ── writing ── */
+  async put(path, disk) {
+    const a = this.p.app.vault.adapter, out = { ...this.extra, version: 1, entries: this.entries };
+    if (this.unparsed.length) out.unparsed = this.unparsed;
+    if (Object.keys(this.deleted).length) out.deleted = this.deleted;
+    const text = JSON.stringify(out, null, 2);
+    if (disk && disk.text === text) { this.lastText = text; return; }
+    const dir = path.split('/').slice(0, -1).join('/');
+    if (dir && !(await a.exists(dir))) await a.mkdir(dir);
+    if (disk && !this.backedUp.has(path)) { await a.write(path.replace(/\.json$/i, '') + '.bak.json', disk.text); this.backedUp.add(path); } // one safety copy per session
+    await a.write(path, text);
+    this.lastText = text;
+  }
+  save() {
+    return this.io(async () => {
+      if (this.locked) { new Notice('Media Calendar: saving is off because the data file could not be read.'); return false; }
+      const path = this.file || this.path;
+      let disk;
+      try { disk = await this.readDisk(path); } catch (e) { await this.fail(e, path); return false; }
+      try {
+        const changed = disk && disk.text !== this.lastText; // another device or program wrote it since
+        if (changed) this.mergeIn(disk.data, this.entries, this.deleted);
+        await this.put(path, disk);
+        if (changed) this.emit();
+        return true;
+      } catch (e) { console.error(e); new Notice('Media Calendar: could not save. ' + e.message, 10000); return false; }
+    });
+  }
+  /** Every change goes through here: [[id, entry or null], ...] in one save. Put back if it can't be saved. */
+  async apply(list, places) {
+    if (!list.length) return true;
+    if (this.locked) { new Notice('Media Calendar: saving is off because the data file could not be read.'); return false; }
+    const base = (this.lastU = Math.max(Date.now(), this.lastU + 1)), at = new Map(this.entries.map((e, i) => [e.id, i])), next = this.entries.slice(), prev = new Map();
+    for (const [id, e] of list) {
+      const i = at.get(id), old = i === undefined ? null : next[i], gone = this.deleted[id], u = Math.max(base, ((old && old.u) || 0) + 1, (gone || 0) + 1);
+      prev.set(id, { old, gone });
+      if (e) { const n = { ...e, id, u }; if (i === undefined) next.push(n); else next[i] = n; delete this.deleted[id]; } else { if (i !== undefined) next[i] = null; this.deleted[id] = u; }
+    }
+    this.entries = next.filter(Boolean);
+    if (places) { // undoing a deletion: back to the same place in the list, which is the day's stacking order
+      const back = new Map(list.map(([id], i) => [id, places[i]])), moved = this.entries.filter(e => back.has(e.id)).sort((a, b) => back.get(a.id) - back.get(b.id));
+      this.entries = this.entries.filter(e => !back.has(e.id));
+      for (const e of moved) this.entries.splice(Math.min(back.get(e.id), this.entries.length), 0, e);
     }
     this.emit();
+    if (await this.save()) return true;
+    const back = [];
+    for (const e of this.entries) { const p = prev.get(e.id); if (!p) back.push(e); else if (p.old) { back.push(p.old); p.done = true; } }
+    for (const [id, p] of prev) { if (p.old && !p.done) back.push(p.old); if (p.gone) this.deleted[id] = p.gone; else delete this.deleted[id]; }
+    this.entries = back; this.emit();
+    return false;
   }
-
-  async save() {
-    if (this.locked) { new Notice('Media Calendar: saving is disabled because the data file could not be read.'); return false; }
-    const a = this.p.app.vault.adapter;
-    try {
-      const dir = this.path.split('/').slice(0, -1).join('/');
-      if (dir && !(await a.exists(dir))) await a.mkdir(dir);
-      if (!this.backedUp && await a.exists(this.path)) { // one safety copy per session
-        await a.write(this.path.replace(/\.json$/i, '') + '.bak.json', await a.read(this.path));
-        this.backedUp = true;
-      }
-      const out = { ...this.extra, version: 1, entries: this.entries };
-      if (this.unparsed.length) out.unparsed = this.unparsed;
-      this.selfWrite = true;
-      await a.write(this.path, JSON.stringify(out, null, 2));
-      window.setTimeout(() => { this.selfWrite = false; }, 800);
-      return true;
-    } catch (e) {
-      this.selfWrite = false; console.error(e);
-      new Notice('Media Calendar: could not save — ' + e.message, 10000);
-      return false;
-    }
-  }
-
   async add(e) {
     const n = normalize({ ...e, id: uid() });
     if (!n) { new Notice('Entry needs a title and a valid date.'); return null; }
     delete n.order; // new and duplicated entries start unordered, so they sit after any manually ordered ones
-    this.entries.push(n); this.emit();
-    if (!(await this.save())) { this.entries.pop(); this.emit(); return null; }
+    return (await this.apply([[n.id, n]])) ? this.get(n.id) || n : null;
+  }
+  patched(id, patch) {
+    const old = this.get(id); if (!old) return null;
+    const n = normalize({ ...old, ...patch });
+    if (n && n.date !== old.date && !('order' in patch)) delete n.order; // moved to another day: its old position doesn't apply there
     return n;
   }
   async update(id, patch) {
-    const i = this.entries.findIndex(x => x.id === id); if (i < 0) return false;
-    const old = this.entries[i], n = normalize({ ...old, ...patch });
+    if (!this.get(id)) return false;
+    const n = this.patched(id, patch);
     if (!n) { new Notice('Entry needs a title and a valid date.'); return false; }
-    if (n.date !== old.date) delete n.order; // moved to another day: its old position doesn't apply there
-    this.entries[i] = n; this.emit();
-    if (!(await this.save())) { this.entries[i] = old; this.emit(); return false; }
-    return true;
+    return this.apply([[id, n]]);
   }
-  async remove(id) {
-    const i = this.entries.findIndex(x => x.id === id); if (i < 0) return false;
-    const [old] = this.entries.splice(i, 1); this.emit();
-    if (!(await this.save())) { this.entries.splice(i, 0, old); this.emit(); return false; }
-    return true;
+  /** [[id, patch], ...] with a single save. */
+  patchMany(list) { return this.apply(list.map(([id, patch]) => [id, this.patched(id, patch)]).filter(x => x[1])); }
+  /** Takes entries out. Returns them, so they can be put back with restore(). */
+  async removeMany(ids) {
+    const gone = ids.map(id => this.get(id)).filter(Boolean);
+    gone.places = gone.map(e => this.entries.indexOf(e));
+    return gone.length && (await this.apply(gone.map(e => [e.id, null]))) ? gone : [];
   }
+  restore(list) { return this.apply(list.map(e => [e.id, e]), list.places); }
   dayList(date) { return this.entries.filter(e => e.date === date).sort(stackSort); }
-  async reorder(date, ids) { // ids: every entry of that day, in the new order
-    const prev = new Map(this.entries.filter(e => e.date === date).map(e => [e, e.order]));
-    ids.forEach((id, i) => { const e = this.entries.find(x => x.id === id); if (e && e.date === date) e.order = i; });
-    this.emit();
-    if (!(await this.save())) { prev.forEach((o, e) => { if (o === undefined) delete e.order; else e.order = o; }); this.emit(); return false; }
-    return true;
-  }
+  /** ids: every entry of that day, in the new order. */
+  reorder(date, ids) { return this.apply(ids.map((id, i) => [id, this.get(id), i]).filter(([, e, i]) => e && e.date === date && e.order !== i).map(([id, e, i]) => [id, { ...e, order: i }])); }
   async moveToEnd(id, toFront) { // for the right-click menu (works on touch screens too)
-    const e = this.entries.find(x => x.id === id); if (!e) return false;
+    const e = this.get(id); if (!e) return false;
     const rest = this.dayList(e.date).filter(x => x.id !== id).map(x => x.id);
     return this.reorder(e.date, toFront ? [id, ...rest] : [...rest, id]);
   }
@@ -194,23 +312,28 @@ class Store {
     const k = norm(e.title); if (!k) return [];
     return this.entries.filter(x => x.id !== e.id && x.type === e.type && norm(x.title) === k && (!x.year || !e.year || x.year === e.year)).sort((a, b) => a.date.localeCompare(b.date));
   }
-  async patchMany(list) { // [[id, patch], ...] with a single save (used when filling in info for many entries)
-    const olds = [];
-    for (const [id, patch] of list) {
-      const i = this.entries.findIndex(x => x.id === id); if (i < 0) continue;
-      const old = this.entries[i], n = normalize({ ...old, ...patch }); if (!n) continue;
-      if (n.date !== old.date) delete n.order;
-      olds.push([i, old]); this.entries[i] = n;
-    }
-    if (!olds.length) return true;
-    this.emit();
-    if (!(await this.save())) { olds.forEach(([i, o]) => { this.entries[i] = o; }); this.emit(); return false; }
-    return true;
+  /** Every entry of the same online title, this one included (by name when it has no match): what “Change match” changes. */
+  sameTitle(e) {
+    return this.entries.filter(x => x.id === e.id || (x.type === e.type && (e.src && e.pid ? x.src === e.src && x.pid === e.pid : !x.pid && norm(x.title) === norm(e.title) && x.year === e.year)));
   }
-  byDate(filter) {
+  /** Episodes of this show logged on other days. */
+  epsElsewhere(e) {
+    const out = {};
+    for (const x of this.entries) {
+      if (x.id === e.id || !x.eps || !(e.src && e.pid && x.src === e.src && x.pid === e.pid)) continue;
+      for (const [s, l] of Object.entries(x.eps)) out[s] = [...new Set([...(out[s] || []), ...l])];
+    }
+    return out;
+  }
+  /** The platform this game was last logged on. */
+  lastPlatform(e) {
+    const k = norm(e.title), mine = this.entries.filter(x => x.type === 'Game' && x.platform && ((e.src && e.pid && x.src === e.src && x.pid === e.pid) || norm(x.title) === k)).sort((a, b) => b.date.localeCompare(a.date));
+    return mine.length ? mine[0].platform : '';
+  }
+  byDate(shows) {
     const m = new Map();
     for (const e of this.entries) {
-      if (filter && filter !== 'All' && e.type !== filter) continue;
+      if (shows && !shows(e.type)) continue;
       if (!m.has(e.date)) m.set(e.date, []);
       m.get(e.date).push(e);
     }
@@ -239,10 +362,10 @@ async function getJson(url, opts = {}) {
 }
 const https = u => (u ? u.replace(/^http:/, 'https:') : '');
 
-async function tmdb(s, q, kind) {
+async function tmdb(s, q, kind, y) {
   if (!s.tmdbKey) throw new Error('TMDB key not set (Settings → Media Calendar)');
   const bearer = s.tmdbKey.length > 40;
-  const url = `https://api.themoviedb.org/3/search/${kind}?query=${enc(q)}&include_adult=false` + (bearer ? '' : `&api_key=${s.tmdbKey}`);
+  const url = `https://api.themoviedb.org/3/search/${kind}?query=${enc(q)}&include_adult=false${y ? `&${kind === 'movie' ? 'year' : 'first_air_date_year'}=${y}` : ''}` + (bearer ? '' : `&api_key=${s.tmdbKey}`);
   const j = await getJson(url, bearer ? { headers: { Authorization: 'Bearer ' + s.tmdbKey } } : {});
   return (j.results || []).slice(0, 12).map(x => ({
     src: 'tmdb-' + kind, pid: String(x.id), title: x.title || x.name, type: kind === 'movie' ? 'Movie' : 'TV',
@@ -501,11 +624,12 @@ async function findMatch(s, e) {
   return best;
 }
 
-async function searchAll(s, q, filter) {
+/** raw, y: only when a year was typed. TMDb is then asked for that year, and for the whole text in case the number is part of the title. */
+async function searchAll(s, q, filter, raw, y) {
   const want = t => filter === 'All' || filter === t;
   const jobs = [];
-  if (want('Movie')) jobs.push(() => tmdb(s, q, 'movie'));
-  if (want('TV')) jobs.push(() => tmdb(s, q, 'tv'));
+  if (want('Movie')) { jobs.push(() => tmdb(s, q, 'movie', y)); if (y) jobs.push(() => tmdb(s, raw, 'movie')); }
+  if (want('TV')) { jobs.push(() => tmdb(s, q, 'tv', y)); if (y) jobs.push(() => tmdb(s, raw, 'tv')); }
   if (want('Book')) { // one search covers books, comics and manga
     const asBook = list => list.map(x => ({ ...x, type: 'Book' }));
     jobs.push(() => bookSearch(s, q));
@@ -514,7 +638,7 @@ async function searchAll(s, q, filter) {
   }
   if (want('Anime')) jobs.push(() => anilist(q, 'ANIME'));
   if (want('Game')) jobs.push(() => gameSearch(s, q));
-  if (want('Podcast')) jobs.push(() => podcasts(q));
+  if (want('Podcast')) jobs.push(() => podcasts(raw || q));
   const settled = await Promise.allSettled(jobs.map(j => j()));
   const results = [], errors = [], seen = new Set();
   for (const r of settled) {
@@ -526,6 +650,151 @@ async function searchAll(s, q, filter) {
     }
   }
   return { results, errors };
+}
+
+/* ───────────── undo, matching and search helpers ───────────── */
+
+/** A notice, with an Undo link when there is something to undo. */
+function toast(text, onUndo, ms = 10000) {
+  if (!onUndo) return new Notice(text, 6000);
+  const f = document.createDocumentFragment(), a = document.createElement('a');
+  f.appendChild(document.createTextNode(text + ' '));
+  a.textContent = 'Undo'; a.className = 'mc-undo'; a.setAttribute('role', 'button'); a.tabIndex = 0;
+  let n = null, used = false;
+  const go = async ev => { ev.preventDefault(); ev.stopPropagation(); if (used) return; used = true; try { await onUndo(); } catch (err) { console.error(err); } finally { if (n) n.hide(); } };
+  a.addEventListener('click', go);
+  a.addEventListener('keydown', ev => { if (ev.key === 'Enter') go(ev); });
+  f.appendChild(a);
+  return (n = new Notice(f, ms));
+}
+/** Changes an entry and offers to undo just those fields. */
+async function updateWithUndo(store, id, patch, text) {
+  const old = store.get(id); if (!old) return false;
+  const was = { order: old.order }; for (const k of Object.keys(patch)) was[k] = old[k];
+  if (!(await store.update(id, patch))) return false;
+  toast(text, () => store.update(id, was));
+  return true;
+}
+async function removeWithUndo(store, ids) {
+  const gone = await store.removeMany(ids); if (!gone.length) return false;
+  toast(gone.length === 1 ? `Deleted “${gone[0].title}”.` : `Deleted ${gone.length} entries.`, () => store.restore(gone));
+  return true;
+}
+/** Copies an entry to another day. The note stays with the original. */
+async function copyWithUndo(store, e, date) {
+  const { note, ...rest } = e, n = await store.add({ ...rest, date });
+  if (n) toast(`Copied “${e.title}” to ${fmtShort(date, true)}.`, () => store.removeMany([n.id]));
+  return n;
+}
+
+/** "Dune 2021" or "Dune (2021)" -> { q: "Dune", y: 2021 }. A number that can't be a release year stays in the title ("Blade Runner 2049"). */
+function splitYear(raw) {
+  const t = String(raw || '').trim(), m = t.match(/^(.*?)[\s(\[]+((?:19|20)\d{2})[\s)\]]*$/);
+  return m && m[1].trim() && +m[2] <= new Date().getFullYear() + 2 ? { q: m[1].trim(), y: +m[2] } : { q: t, y: 0 };
+}
+/** Best matches first: how close the title is, then the year when one was typed, then the source's own order. */
+function rankResults(list, raw, q, y) {
+  const place = {};
+  const score = new Map(list.map(r => {
+    const i = (place[r.src || r.type] = (place[r.src || r.type] || 0) + 1), whole = sim(r.title, raw); // (“Wonder Woman 1984” is a title, not a title and a year)
+    let s = Math.max(sim(r.title, q), whole) * 100 - i * 0.6 + (r.coverUrl ? 2 : 0);
+    if (y && whole < 1 && r.year) { const d = Math.abs(y - r.year); s += d === 0 ? 25 : d === 1 ? 10 : d <= 5 ? -10 : -22; }
+    return [r, s];
+  }));
+  return list.sort((a, b) => score.get(b) - score.get(a));
+}
+
+/** Searching what you logged: title, type, year, genres, people, platform, episodes, details and notes. Built once per entry (a changed entry is a new object). */
+const SEARCH_IX = new WeakMap();
+function searchIndex(e) {
+  let ix = SEARCH_IX.get(e);
+  if (!ix) {
+    const d = e.d || {}, people = [d.directors, d.creators, d.writers, d.artists, d.cast, d.developers, d.publishers, d.studios, d.network].flat().filter(Boolean);
+    ix = {
+      title: e.title.toLowerCase(),
+      tags: [typeLabel(e.type), e.type, e.year, (d.genres || []).join(' '), e.platform, epsLabel(e.eps), e.info, e.note].filter(Boolean).join(' ').toLowerCase(),
+      names: people.map(n => ' ' + String(n).toLowerCase()),
+    };
+    SEARCH_IX.set(e, ix);
+  }
+  return ix;
+}
+/** Commas separate things to look for ("nolan, sci-fi"). The words of a name must belong to one person, so halves of two names never add up to a match. */
+function searchHit(e, q) {
+  const ix = searchIndex(e), tag = t => ix.title.includes(t) || ix.tags.includes(t);
+  return q.split(',').map(p => p.split(/\s+/).filter(Boolean)).every(terms => terms.every(tag) || ix.names.some(n => terms.every(t => n.includes(' ' + t) || tag(t))));
+}
+
+/* ── seasons and platforms ── */
+const canPick = e => (e.src === 'tmdb-tv' || e.src === 'anilist-anime') && !!e.pid;
+const isShow = t => t === 'TV' || t === 'Anime';
+/** [[season, number of episodes], ...] */
+async function fetchSeasons(s, src, pid) {
+  if (src === 'tmdb-tv') return ((await tmdbGet(s, `tv/${enc(pid)}`)).seasons || []).filter(x => x.season_number > 0 && x.episode_count > 0).map(x => [x.season_number, x.episode_count]);
+  const j = await aniPost('query($id:Int){Media(id:$id){episodes nextAiringEpisode{episode}}}', { id: Number(pid) });
+  const m = j.data && j.data.Media, n = (m && (m.episodes || (m.nextAiringEpisode && m.nextAiringEpisode.episode - 1))) || 0;
+  return n > 0 ? [[1, n]] : [];
+}
+const COMMON_PLATFORMS = ['PS5', 'PS4', 'PS3', 'PS2', 'PS1', 'PS Vita', 'PSP', 'Xbox Series X|S', 'Xbox One', 'Xbox 360', 'Xbox', 'Nintendo Switch 2', 'Nintendo Switch', 'Wii U', 'Wii', 'GameCube', 'Nintendo 64', 'SNES', 'NES', 'Game Boy', 'Game Boy Color', 'Game Boy Advance', 'Nintendo DS', 'Nintendo 3DS', 'Sega Genesis', 'Sega Saturn', 'Dreamcast', 'PC', 'Mac', 'iOS', 'Android'];
+const platName = n => String(n || '').replace(/^PlayStation (\d)$/i, 'PS$1').replace(/^PlayStation Vita$/i, 'PS Vita').replace(/^PlayStation Portable$/i, 'PSP').replace(/^PlayStation$/i, 'PS1').replace(/^PC \(Microsoft Windows\)$/i, 'PC');
+
+/** A platform dropdown: the current one, the game's own platforms, the usual ones, and “Other…” for anything else. */
+function platformPicker(plugin, parent, o) {
+  const row = parent.createDiv({ cls: 'mc-plat' }), sel = row.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Platform' } });
+  const other = row.createEl('input', { type: 'text', cls: 'is-hidden', attr: { placeholder: 'Platform' } });
+  const fill = (own, cur) => {
+    sel.empty();
+    sel.createEl('option', { value: '', text: 'Not set' });
+    [...new Set([cur, ...own.map(platName), ...COMMON_PLATFORMS].filter(Boolean))].forEach(x => sel.createEl('option', { value: x, text: x }));
+    sel.createEl('option', { value: '__other', text: 'Other…' });
+    sel.value = cur || '';
+  };
+  fill(o.platforms || [], o.current || '');
+  sel.addEventListener('change', () => { other.toggleClass('is-hidden', sel.value !== '__other'); if (sel.value === '__other') other.focus(); });
+  if (!(o.platforms || []).length && (o.src === 'igdb' || o.src === 'rawg') && o.pid) fetchDetails(plugin.settings, o.src, o.pid).then(d => { // never changes what you picked
+    if (row.isConnected && d && d.platforms && sel.value !== '__other') fill(d.platforms, sel.value);
+  }).catch(() => { /* the usual platforms are there anyway */ });
+  return { get: () => (sel.value === '__other' ? other.value.trim() : sel.value) };
+}
+
+/** The seasons of a show with its episodes as buttons: pick as many as you watched, across seasons. o: { src, pid, init, have, onChange } */
+function episodePicker(plugin, parent, o) {
+  const box = parent.createDiv({ cls: 'mc-eps' });
+  box.createDiv({ cls: 'mc-eps-h', text: 'Episodes watched (optional)' });
+  const body = box.createDiv({ cls: 'mc-eps-body', text: 'Loading seasons…' }), sum = box.createDiv({ cls: 'mc-eps-sum' });
+  const sel = normEps(o.init) || {};
+  let seasons = [], cur = 0;
+  const changed = () => { const t = epsLabel(sel); sum.setText(t ? `Selected: ${t}` : 'Nothing selected.'); o.onChange(normEps(sel)); };
+  const name = ([n]) => (o.src === 'anilist-anime' && seasons.length === 1 ? 'Episodes' : `Season ${n}`) + (sel[n] && sel[n].length ? ` · ${sel[n].length} selected` : '');
+  const draw = () => {
+    body.empty();
+    const [num, count] = seasons[cur], have = new Set((o.have && o.have[num]) || []);
+    const top = body.createDiv({ cls: 'mc-eps-top' }), s = top.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Season' } });
+    seasons.forEach((x, i) => s.createEl('option', { value: String(i), text: name(x) }));
+    s.value = String(cur);
+    s.addEventListener('change', () => { cur = +s.value; draw(); });
+    top.createEl('button', { text: 'All' }).onclick = () => { sel[num] = Array.from({ length: count }, (_, i) => i + 1); changed(); draw(); };
+    top.createEl('button', { text: 'None' }).onclick = () => { delete sel[num]; changed(); draw(); };
+    const grid = body.createDiv({ cls: 'mc-eps-grid' });
+    for (let k = 1; k <= count; k++) {
+      const on = (sel[num] || []).includes(k);
+      const b = grid.createEl('button', { text: String(k), cls: 'mc-ep' + (on ? ' is-on' : '') + (have.has(k) ? ' is-have' : ''), attr: { 'aria-pressed': String(on), 'aria-label': `Episode ${k}`, title: `Episode ${k}${have.has(k) ? ' (logged on another day)' : ''}` } });
+      b.onclick = () => {
+        const list = new Set(sel[num] || []); if (list.has(k)) list.delete(k); else list.add(k);
+        if (list.size) sel[num] = [...list].sort((a, c) => a - c); else delete sel[num];
+        b.toggleClass('is-on', list.has(k)); b.setAttr('aria-pressed', String(list.has(k)));
+        s.options[cur].text = name(seasons[cur]); changed();
+      };
+    }
+  };
+  fetchSeasons(plugin.settings, o.src, o.pid).then(r => {
+    if (!box.isConnected) return;
+    seasons = r.map(([n, c]) => [n, Math.max(c, ...(sel[n] || []))]); // an episode already picked can always be unpicked
+    for (const n of Object.keys(sel)) if (!seasons.some(([x]) => String(x) === n)) seasons.push([Number(n), Math.max(...sel[n])]);
+    if (!seasons.length) { body.setText('No season list is available for this title.'); return; }
+    cur = Math.max(0, seasons.findIndex(([n]) => sel[n]));
+    draw(); changed();
+  }).catch(err => { if (box.isConnected) body.setText('Couldn’t load the seasons: ' + ((err && err.message) || err)); });
 }
 
 /* ───────────── UI helpers ───────────── */
@@ -549,7 +818,7 @@ function coverEl(parent, e, cls) {
 }
 const SAME_PLURAL = new Set(['Manga', 'TV', 'Anime', 'Other']); // read the same in the plural
 const pluralType = (t, n) => (n === 1 || SAME_PLURAL.has(t) ? t : t + 's');
-const metaLine = e => [e.type, e.year, e.info || e.sub].filter(Boolean).join(' · ');
+const metaLine = e => [e.type, e.year, e.platform, epsLabel(e.eps), e.info || (e.eps ? '' : e.sub)].filter(Boolean).join(' · ');
 
 /* ───────────── modals ───────────── */
 
@@ -563,75 +832,126 @@ function sizeModal(modal, plugin) {
   modal.modalEl.style.width = Math.min(plugin.settings.modalWidth, Math.floor(window.innerWidth * 0.95)) + 'px';
 }
 
+/** Doing it again: [checkbox text, what is saved in the details]. */
+const AGAIN = { Movie: ['Rewatch', 'Rewatch'], TV: ['Rewatch', 'Rewatch'], Anime: ['Rewatch', 'Rewatch'], Book: ['Re-read', 'Reread'], Game: ['Replay', 'Replay'] };
+const INFO_HINT = { Movie: 'Cinema, with friends…', TV: 'Anything else…', Anime: 'Anything else…', Book: 'Vol. 3, chapters 1–5…', Game: 'How far you got…', Podcast: 'Episode…', Other: 'Details…' };
+
+/** Add media: search for a title, pick it, then say when and how. */
 class AddModal extends Modal {
-  constructor(app, plugin, date) { super(app); this.plugin = plugin; this.date = date; this.type = 'All'; this.sel = null; this.tok = 0; }
-  onOpen() {
-    sizeModal(this, this.plugin);
-    const c = this.contentEl; c.addClass('mc-modal'); this.titleEl.setText('Add media');
+  constructor(app, plugin, date) { super(app); this.plugin = plugin; this.date = date; this.type = 'All'; this.tok = 0; this.query = ''; this.results = []; this.note = 'Type a title and press Enter. Add a year to narrow it, as in “Dune 2021”.'; }
+  onOpen() { sizeModal(this, this.plugin); this.contentEl.addClass('mc-modal'); this.drawSearch(); }
+  onClose() { this.tok++; this.contentEl.empty(); }
+  drawSearch() {
+    const c = this.contentEl; c.empty(); this.titleEl.setText('Add media');
     const top = c.createDiv({ cls: 'mc-add-top' });
     this.input = top.createEl('input', { type: 'text', cls: 'mc-grow', attr: { placeholder: 'Search a title…' } });
+    this.input.value = this.query;
     this.input.addEventListener('keydown', e => { if (e.key === 'Enter') this.search(); });
     top.createEl('button', { text: 'Search', cls: 'mod-cta' }).onclick = () => this.search();
-    const d = top.createEl('input', { type: 'date' }); d.value = this.date; d.onchange = () => { this.date = d.value; };
     const row = c.createDiv({ cls: 'mc-chips' });
     [['All', 'All'], ...TYPES.filter(t => t !== 'Other').map(t => [t, typeLabel(t)])].forEach(([t, label]) => {
       const b = row.createEl('button', { text: label, cls: 'mc-chip' + (t === this.type ? ' on' : '') });
       b.onclick = () => { this.type = t; row.querySelectorAll('.mc-chip').forEach(x => x.toggleClass('on', x === b)); if (this.input.value.trim()) this.search(); };
     });
-    this.status = c.createDiv({ cls: 'mc-status', text: 'Type a title and press Enter.' });
+    this.status = c.createDiv({ cls: 'mc-status', text: this.note });
     this.grid = c.createDiv({ cls: 'mc-results' });
-    this.foot = c.createDiv({ cls: 'mc-foot' });
-    this.selLabel = this.foot.createDiv({ cls: 'mc-grow mc-sel', text: 'Nothing selected' });
-    this.info = this.foot.createEl('input', { type: 'text', attr: { placeholder: 'Details (vol. 3, S02E05, episode, platform…)' } });
-    this.addBtn = this.foot.createEl('button', { text: 'Add to calendar', cls: 'mod-cta' });
-    this.addBtn.disabled = true; this.addBtn.onclick = () => this.confirm();
-
-    const det = c.createEl('details', { cls: 'mc-manual' });
-    det.createEl('summary', { text: "Can't find it? Add manually" });
-    const f = det.createDiv({ cls: 'mc-form' });
-    const t = f.createEl('input', { type: 'text', attr: { placeholder: 'Title' } });
-    const ty = f.createEl('select'); TYPES.forEach(x => ty.createEl('option', { text: typeLabel(x), value: x }));
-    const yr = f.createEl('input', { type: 'number', attr: { placeholder: 'Year' } });
-    const inf = f.createEl('input', { type: 'text', attr: { placeholder: 'Details' } });
-    const cu = f.createEl('input', { type: 'text', cls: 'mc-wide', attr: { placeholder: 'Cover image URL (optional)' } });
-    f.createEl('button', { text: 'Add manually' }).onclick = async () => {
-      if (!t.value.trim()) return new Notice('Enter a title.');
-      if (!DATE_RE.test(this.date)) return new Notice('Pick a valid date.');
-      const ok = await this.plugin.store.add({ title: t.value, type: ty.value, date: this.date, year: yr.value, info: inf.value, coverUrl: cu.value });
-      if (ok) { new Notice(`Added “${ok.title}” to ${ok.date}`); t.value = yr.value = inf.value = cu.value = ''; }
+    this.renderResults();
+    const foot = c.createDiv({ cls: 'mc-foot' });
+    foot.createEl('button', { text: 'Can’t find it? Add by hand' }).onclick = () => {
+      this.query = this.input.value; this.tok++;
+      this.drawDetails({ title: splitYear(this.query).q, year: splitYear(this.query).y || null, type: this.type === 'All' ? 'Movie' : this.type, manual: true });
     };
-    window.setTimeout(() => this.input.focus(), 50);
+    window.setTimeout(() => { if (this.input.isConnected) this.input.focus(); }, 50);
   }
   async search() {
-    const q = this.input.value.trim(); if (!q) return;
-    const tok = ++this.tok; this.sel = null; this.updateFoot(); this.grid.empty();
+    const raw = this.input.value.trim(); if (!raw) return;
+    const tok = ++this.tok, { q, y } = splitYear(raw);
+    this.query = raw; this.results = []; this.grid.empty();
     this.status.setText('Searching…');
-    const { results, errors } = await searchAll(this.plugin.settings, q, this.type);
+    const { results, errors } = await searchAll(this.plugin.settings, q, this.type, y ? raw : '', y);
     if (tok !== this.tok) return;
+    this.results = rankResults(results, raw, q, y);
+    const err = errors.length ? ' · ' + errors.join(' · ') : '';
+    this.note = results.length ? `${results.length} result${results.length === 1 ? '' : 's'}. Click the right one.${err}` : (errors.join(' · ') || 'No results. Try another spelling, or add it by hand.');
+    this.status.setText(this.note);
+    this.renderResults();
+  }
+  renderResults() {
     this.grid.empty();
-    results.forEach(r => {
-      const card = this.grid.createDiv({ cls: 'mc-card' });
+    this.results.forEach(r => {
+      const card = this.grid.createDiv({ cls: 'mc-card', attr: { tabindex: '0', role: 'button' } });
       coverEl(card, r);
       card.createDiv({ cls: 'mc-card-title', text: r.title });
       card.createDiv({ cls: 'mc-card-meta', text: metaLine(r) });
-      card.onclick = () => { this.grid.querySelectorAll('.mc-card').forEach(x => x.removeClass('sel')); card.addClass('sel'); this.sel = r; this.updateFoot(); };
+      const go = () => { this.query = this.input.value; this.drawDetails(r); };
+      card.onclick = go;
+      card.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
     });
-    const err = errors.length ? ' · ' + errors.join(' · ') : '';
-    this.status.setText(results.length ? `${results.length} results${err}` : (errors.join(' · ') || 'No results. Try another spelling or add it manually below.'));
   }
-  updateFoot() {
-    this.selLabel.setText(this.sel ? `${this.sel.title}${this.sel.year ? ' (' + this.sel.year + ')' : ''}` : 'Nothing selected');
-    this.addBtn.disabled = !this.sel;
-  }
-  async confirm() {
-    if (!this.sel) return;
-    if (!DATE_RE.test(this.date)) return new Notice('Pick a valid date.');
-    const r = this.sel;
-    const ok = await this.plugin.addEntry({ title: r.title, type: r.type, date: this.date, coverUrl: r.coverUrl, year: r.year, info: this.info.value.trim() || r.sub || '', src: r.src || '', pid: r.pid || '', d: r.seed });
-    if (ok) {
-      new Notice(`Added “${r.title}” to ${this.date}`);
-      this.sel = null; this.info.value = ''; this.grid.querySelectorAll('.mc-card').forEach(x => x.removeClass('sel')); this.updateFoot();
+  /** The second step. r: a search result, or { manual: true } for something typed by hand. */
+  drawDetails(r) {
+    const p = this.plugin, store = p.store, c = this.contentEl; c.empty(); c.scrollTop = 0;
+    this.titleEl.setText(r.manual ? 'Add by hand' : 'Add to calendar');
+    let type = r.type, eps, plat = null, again = null, title = null, year = null, cover = null;
+    if (!r.manual) {
+      const head = c.createDiv({ cls: 'mc-pick' });
+      coverEl(head, r, 'mc-pick-cover');
+      const t = head.createDiv({ cls: 'mc-grow' });
+      t.createDiv({ cls: 'mc-pick-title', text: r.title });
+      t.createDiv({ cls: 'mc-card-meta', text: [typeLabel(r.type), r.year, r.sub].filter(Boolean).join(' · ') });
     }
+    const form = c.createDiv({ cls: 'mc-addform' });
+    const field = (parent, label, build) => { const f = parent.createDiv({ cls: 'mc-efield' }); f.createEl('label', { text: label }); build(f.createDiv({ cls: 'mc-ectl' })); return f; };
+    if (r.manual) {
+      field(form, 'Title', f => { title = f.createEl('input', { type: 'text', attr: { 'aria-label': 'Title' } }); title.value = r.title || ''; });
+      field(form, 'Type', f => { const s = f.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Type' } }); TYPES.forEach(x => s.createEl('option', { text: typeLabel(x), value: x })); s.value = type; s.onchange = () => { type = s.value; perType(); }; });
+      field(form, 'Year', f => { year = f.createEl('input', { type: 'number', attr: { placeholder: 'Optional', 'aria-label': 'Year' } }); if (r.year) year.value = String(r.year); });
+    }
+    let day;
+    field(form, 'Day', f => {
+      day = f.createEl('input', { type: 'date', attr: { 'aria-label': 'Day' } }); day.value = this.date;
+      day.onchange = () => { this.date = day.value; };
+      f.createEl('button', { text: 'Today' }).onclick = () => { this.date = day.value = fmt(new Date()); };
+    });
+    const special = form.createDiv({ cls: 'mc-addspecial' }); // the rows that depend on the type
+    let info, note;
+    field(form, 'Details', f => { info = f.createEl('input', { type: 'text', attr: { 'aria-label': 'Details' } }); if (type === 'Book' || type === 'Podcast') info.value = r.sub || ''; });
+    field(form, 'Note', f => { note = f.createEl('textarea', { cls: 'mc-note', attr: { rows: '2', placeholder: 'Optional, in your own words', 'aria-label': 'Note' } }); });
+    if (r.manual) field(form, 'Cover image URL', f => { cover = f.createEl('input', { type: 'text', attr: { placeholder: 'Optional', 'aria-label': 'Cover image URL' } }); });
+    const perType = () => {
+      special.empty(); eps = undefined; plat = null; again = null;
+      info.setAttr('placeholder', INFO_HINT[type] || '');
+      const before = r.manual ? [] : store.others({ id: '', title: r.title, type, year: r.year });
+      if (AGAIN[type]) field(special, AGAIN[type][0], f => {
+        const l = f.createEl('label', { cls: 'mc-check' }); again = l.createEl('input', { type: 'checkbox' });
+        again.checked = type === 'Movie' && before.length > 0; // books, games and shows take several days, so an earlier day doesn't mean you started over
+        l.createSpan({ text: before.length ? `Logged before, last on ${fmtShort(before[before.length - 1].date, true)}` : 'I’ve finished this before' });
+      });
+      if (type === 'Game') field(special, 'Platform', f => { plat = platformPicker(p, f, { current: r.manual ? '' : store.lastPlatform(r), src: r.src, pid: r.pid }); });
+      if (canPick(r)) episodePicker(p, special, { src: r.src, pid: r.pid, have: store.epsElsewhere({ id: '', src: r.src, pid: r.pid }), onChange: x => { eps = x; } });
+    };
+    perType();
+    const foot = c.createDiv({ cls: 'mc-foot' });
+    foot.createEl('button', { text: 'Back' }).onclick = () => this.drawSearch();
+    foot.createDiv({ cls: 'mc-grow' });
+    const more = foot.createEl('button', { text: 'Add and find another' }), add = foot.createEl('button', { text: 'Add', cls: 'mod-cta' });
+    const go = async another => {
+      const name = title ? title.value.trim() : r.title;
+      if (!name) { new Notice('Enter a title.'); return; }
+      if (!DATE_RE.test(day.value)) { new Notice('Pick a valid date.'); return; }
+      add.disabled = more.disabled = true;
+      const url = cover ? cover.value.trim() : r.coverUrl;
+      const n = await p.addEntry({
+        title: name, type, date: day.value, year: year ? year.value : r.year, coverUrl: url || '', customCover: cover && url ? true : undefined,
+        info: [again && again.checked ? AGAIN[type][1] : '', info.value.trim()].filter(Boolean).join(' · '),
+        note: note.value, platform: plat ? plat.get() : '', eps, src: r.src || '', pid: r.pid || '', d: r.seed,
+      });
+      if (!n) { add.disabled = more.disabled = false; return; }
+      toast(`Added “${n.title}” to ${fmtShort(n.date, true)}.${p.shows(n.type) ? '' : ` ${typeLabel(n.type)} is hidden in the calendar’s type list.`}`, () => store.removeMany([n.id]));
+      if (another) { this.query = ''; this.results = []; this.note = 'Type a title and press Enter.'; this.drawSearch(); } else this.close();
+    };
+    add.onclick = () => go(false); more.onclick = () => go(true);
+    window.setTimeout(() => { const el = title || day; if (el.isConnected && !MOBILE) el.focus(); }, 50);
   }
 }
 
@@ -660,7 +980,7 @@ class ConfirmDelete extends Modal {
     const bar = this.contentEl.createDiv({ cls: 'mc-actions' });
     bar.createDiv({ cls: 'mc-grow' });
     bar.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
-    bar.createEl('button', { text: 'Delete', cls: 'mod-warning' }).onclick = async () => { if (await this.plugin.store.remove(this.e.id)) this.close(); };
+    bar.createEl('button', { text: 'Delete', cls: 'mod-warning' }).onclick = async () => { if (await removeWithUndo(this.plugin.store, [this.e.id])) this.close(); };
   }
 }
 
@@ -668,21 +988,23 @@ function entryMenu(plugin, ev, entry) {
   ev.preventDefault(); ev.stopPropagation();
   const app = plugin.app, store = plugin.store, e = store.entries.find(x => x.id === entry.id) || entry, m = new Menu();
   m.addItem(i => i.setTitle('Open details').setIcon('info').onClick(() => new DetailsModal(app, plugin, e).open()));
-  m.addItem(i => i.setTitle('Rename').setIcon('pencil').onClick(() => new PromptModal(app, 'Rename', e.title, v => store.update(e.id, { title: v })).open()));
+  m.addItem(i => i.setTitle('Rename').setIcon('pencil').onClick(() => new PromptModal(app, 'Rename', e.title, v => updateWithUndo(store, e.id, { title: v }, `Renamed to “${v}”.`)).open()));
   m.addSeparator();
   m.addItem(i => i.setTitle('Change cover…').setIcon('images').onClick(() => new CoverPicker(app, plugin, e).open()));
   m.addItem(i => i.setTitle('Change still…').setIcon('image').onClick(() => new StillPicker(app, plugin, e.id).open()));
   m.addItem(i => i.setTitle('Set cover URL').setIcon('link').onClick(() => new PromptModal(app, 'Cover image URL', e.coverUrl || '', v => store.update(e.id, { coverUrl: v, customCover: true })).open()));
   if (e.customCover && e.d && e.d.coverUrl) m.addItem(i => i.setTitle('Use automatic cover').setIcon('undo-2').onClick(() => store.update(e.id, { coverUrl: e.d.coverUrl, customCover: false })));
   if (e.still) m.addItem(i => i.setTitle('Use automatic still').setIcon('undo-2').onClick(() => store.update(e.id, { still: '' })));
+  if (!NO_INFO.has(e.type)) m.addItem(i => i.setTitle('Change match…').setIcon('search').onClick(() => new MatchModal(app, plugin, e.id).open()));
   m.addItem(i => i.setTitle('Refresh info').setIcon('refresh-cw').onClick(() => plugin.refreshInfo(e.id)));
   m.addSeparator();
   if (store.dayList(e.date).length > 1) {
     m.addItem(i => i.setTitle('Bring to front').setIcon('arrow-up-to-line').onClick(() => store.moveToEnd(e.id, true)));
     m.addItem(i => i.setTitle('Send to back').setIcon('arrow-down-to-line').onClick(() => store.moveToEnd(e.id, false)));
   }
+  if (isShow(e.type)) m.addItem(i => i.setTitle(e.eps ? 'Edit episodes…' : 'Add episodes…').setIcon('list-checks').onClick(() => EpisodesModal.show(app, plugin, e)));
   m.addItem(i => i.setTitle('Log again…').setIcon('rotate-ccw').onClick(() => new LogAgainModal(app, plugin, e).open()));
-  m.addItem(i => i.setTitle('Duplicate to today').setIcon('copy').onClick(async () => { if (await store.add({ ...e, date: fmt(new Date()) })) new Notice('Duplicated to today'); }));
+  m.addItem(i => i.setTitle('Duplicate to today').setIcon('copy').onClick(() => copyWithUndo(store, e, fmt(new Date()))));
   m.addSeparator();
   m.addItem(i => i.setTitle('Delete').setIcon('trash').onClick(() => new ConfirmDelete(app, plugin, e).open()));
   m.showAtMouseEvent(ev);
@@ -769,7 +1091,7 @@ function factRows(e) {
 class DetailsModal extends Modal {
   constructor(app, plugin, entry) { super(app); this.plugin = plugin; this.id = entry.id; this.editOpen = false; this.closed = false; this.sig = ''; }
   get entry() { return this.plugin.store.entries.find(x => x.id === this.id); }
-  sigOf(e) { return [e.title, e.type, e.date, e.year, e.info, e.coverUrl, e.still, e.d ? (e.d.backdropUrl || 1) : 0, this.plugin.store.others(e).map(x => x.id + x.date + x.info).join()].join('|'); }
+  sigOf(e) { return [e.title, e.type, e.date, e.year, e.info, e.coverUrl, e.still, e.d ? (e.d.backdropUrl || 1) : 0, e.src, e.pid, e.platform, epsLabel(e.eps), this.plugin.store.others(e).map(x => x.id + x.date + x.info + epsLabel(x.eps)).join()].join('|'); }
   onOpen() {
     this.modalEl.addClass('mc-detail');
     this.containerEl.addClass('mc-detail-container');
@@ -778,7 +1100,7 @@ class DetailsModal extends Modal {
     this.unsub = this.plugin.store.on(() => { const e = this.entry; if (!e) { this.close(); return; } if (this.sigOf(e) !== this.sig) this.render(); });
     this.render();
   }
-  onClose() { this.closed = true; if (this.unsub) this.unsub(); this.contentEl.empty(); }
+  onClose() { this.saveNote(); this.closed = true; if (this.unsub) this.unsub(); this.contentEl.empty(); }
 
   loadStill(e, el, wrap) {
     const p = this.plugin, raw = p.stillOf(e);
@@ -796,6 +1118,7 @@ class DetailsModal extends Modal {
   render() {
     if (this.closed) return;
     const e = this.entry; if (!e) { this.close(); return; }
+    const oldNote = this.noteEl, typing = oldNote && oldNote.ownerDocument.activeElement === oldNote ? oldNote.selectionStart : -1;
     this.sig = this.sigOf(e);
     const p = this.plugin, d = e.d || {}, c = this.contentEl;
     c.empty(); c.addClass('mc-d');
@@ -821,6 +1144,7 @@ class DetailsModal extends Modal {
       if (cur.customCover && cur.d && cur.d.coverUrl) m.addItem(i => i.setTitle('Use automatic cover').setIcon('undo-2').onClick(() => p.store.update(cur.id, { coverUrl: cur.d.coverUrl, customCover: false })));
       if (cur.still) m.addItem(i => i.setTitle('Use automatic still').setIcon('undo-2').onClick(() => p.store.update(cur.id, { still: '' })));
       m.addSeparator();
+      if (!NO_INFO.has(cur.type)) m.addItem(i => i.setTitle('Change match…').setIcon('search').onClick(() => new MatchModal(this.app, p, cur.id).open()));
       m.addItem(i => i.setTitle('Refresh info').setIcon('refresh-cw').onClick(() => p.refreshInfo(cur.id)));
       m.showAtMouseEvent(ev);
     });
@@ -833,6 +1157,9 @@ class DetailsModal extends Modal {
     if (e.year) meta.createSpan({ text: String(e.year) });
     meta.createSpan({ text: e.type });
     if (d.runtime) meta.createSpan({ text: fmtRuntime(d.runtime) + (e.type === 'TV' || e.type === 'Anime' ? ' per episode' : '') });
+    if (d.rating) meta.createSpan({ text: `★ ${d.rating}/${d.ratingMax || 10}`, attr: { title: `Rating on ${SRC_NAME[e.src] || 'the online source'}` } });
+    if (e.platform) meta.createSpan({ text: e.platform });
+    if (e.eps) meta.createSpan({ text: epsLabel(e.eps) });
     if (e.info) meta.createSpan({ text: e.info });
     const pill = meta.createSpan({ cls: 'mc-pill is-on', attr: { title: 'The day this entry is logged on' } });
     setIcon(pill.createSpan(), 'calendar-days'); pill.createSpan({ text: fmtDay(e.date) });
@@ -842,6 +1169,9 @@ class DetailsModal extends Modal {
     setIcon(again.createSpan('mc-log-ico'), 'rotate-ccw');
     again.createSpan({ text: 'Log again…' });
     again.addEventListener('click', () => new LogAgainModal(this.app, p, this.entry || e).open());
+    const side2 = (icon, text, fn) => { const b = act.createEl('button', { cls: 'mc-act-btn' }); setIcon(b.createSpan('mc-log-ico'), icon); b.createSpan({ text }); b.addEventListener('click', fn); };
+    if (isShow(e.type)) side2('list-checks', e.eps ? 'Edit episodes…' : 'Add episodes…', () => EpisodesModal.show(this.app, p, this.entry || e));
+    if (!NO_INFO.has(e.type)) side2('search', 'Change match…', () => new MatchModal(this.app, p, e.id).open());
     if (e.src && !e.d) act.createSpan({ cls: 'mc-d-note', text: p.settings.fetchInfo === false ? 'Info lookup is off in settings.' : 'Info not fetched yet. Use ⋯ → Refresh info.' });
 
     if (d.overview) {
@@ -850,6 +1180,7 @@ class DetailsModal extends Modal {
     }
     if (d.genres && d.genres.length) { const g = body.createDiv('mc-tags'); d.genres.forEach(x => g.createSpan({ cls: 'mc-tag', text: x })); }
     this.loggedRow(body, e);
+    this.noteBox(body, e, typing);
     const rows = factRows(e);
     if (rows.length || d.url) {
       const f = body.createDiv('mc-facts');
@@ -857,6 +1188,23 @@ class DetailsModal extends Modal {
       if (d.url) { f.createDiv({ cls: 'mc-fact-k', text: 'Source' }); f.createDiv('mc-fact-v').createEl('a', { text: SRC_NAME[e.src] || 'Open', href: d.url }); }
     }
     this.editSection(body, e);
+  }
+
+  /** Your own note for this entry. Saved as you type; a redraw while you type (info arriving) keeps your text and your place. */
+  noteBox(body, e, typing) {
+    const row = body.createDiv({ cls: 'mc-noterow' }); row.createSpan({ cls: 'mc-logrow-k', text: 'Note' });
+    const ta = (this.noteEl = row.createEl('textarea', { cls: 'mc-note', attr: { rows: '1', placeholder: 'Add a note (optional)', 'aria-label': 'Note' } }));
+    ta.value = this.draft !== undefined ? this.draft : e.note || '';
+    const fit = () => { ta.style.height = 'auto'; if (ta.scrollHeight) ta.style.height = ta.scrollHeight + 2 + 'px'; };
+    ta.addEventListener('input', () => { fit(); this.draft = ta.value; window.clearTimeout(this.noteT); this.noteT = window.setTimeout(() => this.saveNote(), 700); });
+    ta.addEventListener('blur', () => this.saveNote());
+    window.setTimeout(() => { if (ta.isConnected) fit(); }, 0);
+    if (typing >= 0) { ta.focus({ preventScroll: true }); ta.setSelectionRange(typing, typing); }
+  }
+  async saveNote() {
+    window.clearTimeout(this.noteT);
+    const text = this.draft, e = this.entry; if (text === undefined || !e) return;
+    if (text.trim() === (e.note || '') || (await this.plugin.store.update(this.id, { note: text }))) { if (this.draft === text) this.draft = undefined; }
   }
 
   /** Every day this title is logged (rewatches, rereads, a show's episodes): click a date to open that entry. */
@@ -867,7 +1215,7 @@ class DetailsModal extends Modal {
     let show = all;
     if (all.length > 12) { show = all.slice(0, 11); if (!show.includes(e)) show.push(e); show.sort((a, b) => a.date.localeCompare(b.date)); }
     for (const x of show) {
-      const label = fmtShort(x.date, true) + (x.info ? ` · ${x.info}` : '');
+      const label = fmtShort(x.date, true) + (x.eps ? ` · ${epsLabel(x.eps)}` : '') + (x.info ? ` · ${x.info}` : '');
       if (x === e) { wrap.createSpan({ cls: 'mc-tag is-current', text: label, attr: { title: 'This entry' } }); continue; }
       const chip = wrap.createSpan({ cls: 'mc-tag mc-tag-link', text: label, attr: { title: 'Open this entry' } });
       chip.addEventListener('click', () => { this.close(); new DetailsModal(this.app, p, x).open(); });
@@ -876,7 +1224,7 @@ class DetailsModal extends Modal {
   }
 
   editSection(body, e) {
-    const p = this.plugin, ed = body.createEl('details', { cls: 'mc-d-edit' });
+    const p = this.plugin, d = e.d || {}, ed = body.createEl('details', { cls: 'mc-d-edit' });
     if (this.editOpen) ed.open = true;
     ed.addEventListener('toggle', () => { this.editOpen = ed.open; });
     ed.createEl('summary', { text: 'Edit details' });
@@ -884,6 +1232,8 @@ class DetailsModal extends Modal {
     const title = field('Title', createEl('input', { type: 'text' })); title.value = e.title;
     const type = field('Type', createEl('select')); TYPES.forEach(t => type.createEl('option', { text: typeLabel(t), value: t })); type.value = e.type;
     const date = field('Date', createEl('input', { type: 'date' })); date.value = e.date;
+    const platHost = createDiv('mc-ectl'), plat = platformPicker(p, platHost, { current: e.platform, platforms: d.platforms }); field('Platform', platHost);
+    const platRow = platHost.parentElement, onType = () => platRow.toggleClass('is-hidden', type.value !== 'Game'); type.addEventListener('change', onType); onType();
     const info = field('Details', createEl('input', { type: 'text' })); info.value = e.info || '';
     const cover = field('Custom Cover URL', createEl('input', { type: 'text' })); cover.value = e.coverUrl || '';
     const bar = ed.createDiv({ cls: 'mc-actions' });
@@ -891,40 +1241,133 @@ class DetailsModal extends Modal {
     let armed = false;
     del.onclick = async () => {
       if (!armed) { armed = true; del.setText('Click again to confirm'); window.setTimeout(() => { armed = false; del.setText('Delete'); }, 3000); return; }
-      await p.store.remove(this.id); // the card closes itself when its entry disappears
+      await removeWithUndo(p.store, [this.id]); // the card closes itself when its entry disappears
     };
     bar.createDiv({ cls: 'mc-grow' });
     bar.createEl('button', { text: 'Save', cls: 'mod-cta' }).onclick = async () => {
-      const patch = { title: title.value, type: type.value, date: date.value, info: info.value, coverUrl: cover.value };
+      const patch = { title: title.value, type: type.value, date: date.value, info: info.value, coverUrl: cover.value, platform: type.value === 'Game' ? plat.get() : '' };
       if (cover.value.trim() !== (e.coverUrl || '')) patch.customCover = !!cover.value.trim();
-      if (await p.store.update(this.id, patch)) { new Notice('Saved'); if (!this.closed) { this.sig = ''; this.render(); } }
+      if (await updateWithUndo(p.store, this.id, patch, 'Saved.')) { if (!this.closed) { this.sig = ''; this.render(); } }
     };
   }
 }
 
-/** Log the same title on another day (a rewatch, a reread, the next episode). Copies the cover and info. */
+/** Log the same title on another day (a rewatch, a reread, the next episodes). Copies the cover and info. */
 class LogAgainModal extends Modal {
-  constructor(app, plugin, entry) { super(app); this.plugin = plugin; this.e = entry; }
+  constructor(app, plugin, entry) { super(app); this.plugin = plugin; this.e = plugin.store.get(entry.id) || entry; }
   onOpen() {
-    applyGlass(this);
+    sizeModal(this, this.plugin); this.modalEl.style.width = 'min(560px, 95vw)';
     this.titleEl.setText('Log again');
-    const c = this.contentEl, e = this.e;
-    c.createDiv({ text: `“${e.title}”`, cls: 'mc-card-title' });
-    const f = c.createDiv({ cls: 'mc-form' });
-    const d = f.createEl('input', { type: 'date' }); d.value = fmt(new Date());
-    const info = f.createEl('input', { type: 'text', attr: { placeholder: 'Details (S02E06, vol. 4, rewatch…)' } });
-    const go = async () => {
-      if (!DATE_RE.test(d.value)) return new Notice('Pick a valid date.');
-      const n = await this.plugin.store.add({ ...e, date: d.value, info: info.value.trim() });
-      if (n) { new Notice(`Logged “${n.title}” on ${n.date}`); this.close(); }
-    };
-    info.addEventListener('keydown', ev => { if (ev.key === 'Enter') go(); });
+    const c = this.contentEl, e = this.e, p = this.plugin; c.addClass('mc-modal');
+    c.createDiv({ text: `“${e.title}” on another day`, cls: 'mc-status' });
+    const field = (label, build) => { const f = c.createDiv({ cls: 'mc-efield' }); f.createEl('label', { text: label }); build(f.createDiv({ cls: 'mc-ectl' })); };
+    let d, info, eps, plat = null;
+    field('Day', f => { d = f.createEl('input', { type: 'date', attr: { 'aria-label': 'Day' } }); d.value = fmt(new Date()); });
+    if (e.type === 'Game') field('Platform', f => { plat = platformPicker(p, f, { current: e.platform || p.store.lastPlatform(e), platforms: e.d && e.d.platforms, src: e.src, pid: e.pid }); });
+    if (canPick(e)) episodePicker(p, c, { src: e.src, pid: e.pid, have: p.store.epsElsewhere({ id: '', src: e.src, pid: e.pid }), onChange: x => { eps = x; } });
+    field('Details', f => { info = f.createEl('input', { type: 'text', attr: { placeholder: 'Rewatch, vol. 4…', 'aria-label': 'Details' } }); });
     const bar = c.createDiv({ cls: 'mc-actions' });
     bar.createDiv({ cls: 'mc-grow' });
     bar.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
-    bar.createEl('button', { text: 'Log it', cls: 'mod-cta' }).onclick = go;
+    const ok = bar.createEl('button', { text: 'Log it', cls: 'mod-cta' });
+    const go = async () => {
+      if (ok.disabled) return;
+      if (!DATE_RE.test(d.value)) { new Notice('Pick a valid date.'); return; }
+      ok.disabled = true;
+      const { note, ...rest } = p.store.get(e.id) || e, n = await p.store.add({ ...rest, date: d.value, info: info.value.trim(), eps, platform: plat ? plat.get() : e.platform });
+      if (!n) { ok.disabled = false; return; }
+      toast(`Logged “${n.title}” on ${fmtShort(n.date, true)}.`, () => p.store.removeMany([n.id])); this.close();
+    };
+    ok.onclick = go;
+    info.addEventListener('keydown', ev => { if (ev.key === 'Enter') go(); });
     window.setTimeout(() => d.focus(), 30);
   }
+  onClose() { this.contentEl.empty(); }
+}
+
+/** Change which episodes one entry is for. */
+class EpisodesModal extends Modal {
+  constructor(app, plugin, id) { super(app); this.plugin = plugin; this.id = id; }
+  static show(app, plugin, e) {
+    if (!canPick(e)) { new Notice('This entry isn’t matched to a show online, so there is no episode list. Use “Change match…” first.', 7000); return; }
+    new EpisodesModal(app, plugin, e.id).open();
+  }
+  onOpen() {
+    const p = this.plugin, e = p.store.get(this.id), c = this.contentEl; if (!e) { this.close(); return; }
+    sizeModal(this, p); this.modalEl.style.width = 'min(560px, 95vw)'; c.addClass('mc-modal');
+    this.titleEl.setText('Episodes');
+    c.createDiv({ cls: 'mc-status', text: `“${e.title}” on ${fmtShort(e.date, true)}` });
+    let eps = e.eps;
+    episodePicker(p, c, { src: e.src, pid: e.pid, init: e.eps, have: p.store.epsElsewhere(e), onChange: x => { eps = x; } });
+    const bar = c.createDiv({ cls: 'mc-actions' });
+    bar.createDiv({ cls: 'mc-grow' });
+    bar.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    bar.createEl('button', { text: 'Save', cls: 'mod-cta' }).onclick = async () => {
+      if (epsLabel(eps) === epsLabel(e.eps)) { this.close(); return; }
+      if (await updateWithUndo(p.store, this.id, { eps }, epsCount(eps) ? `“${e.title}” is now ${epsLabel(eps)}.` : `Cleared the episodes of “${e.title}”.`)) this.close();
+    };
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+/** Pick the right online title. Every day the title is logged on changes with it. */
+class MatchModal extends Modal {
+  constructor(app, plugin, id) { super(app); this.plugin = plugin; this.id = id; this.tok = 0; }
+  onOpen() {
+    const p = this.plugin, e = p.store.get(this.id), c = this.contentEl; if (!e) { this.close(); return; }
+    sizeModal(this, p); c.addClass('mc-modal');
+    this.titleEl.setText('Change match');
+    const n = p.store.sameTitle(e).length;
+    c.createDiv({ cls: 'mc-status', text: `Pick the right title for “${e.title}”.` + (n > 1 ? ` All ${n} entries of it change together.` : '') });
+    const top = c.createDiv({ cls: 'mc-add-top' });
+    this.input = top.createEl('input', { type: 'text', cls: 'mc-grow', attr: { placeholder: 'Title (add a year to narrow it)' } });
+    this.input.value = e.title;
+    this.input.addEventListener('keydown', ev => { if (ev.key === 'Enter') this.search(); });
+    this.type = top.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Type' } });
+    TYPES.filter(t => !NO_INFO.has(t)).forEach(t => this.type.createEl('option', { text: typeLabel(t), value: t }));
+    this.type.value = NO_INFO.has(e.type) ? 'Movie' : e.type;
+    this.type.onchange = () => this.search();
+    top.createEl('button', { text: 'Search', cls: 'mod-cta' }).onclick = () => this.search();
+    this.status = c.createDiv({ cls: 'mc-status' });
+    this.grid = c.createDiv({ cls: 'mc-results' });
+    this.search();
+  }
+  onClose() { this.tok++; this.contentEl.empty(); }
+  async search() {
+    const raw = this.input.value.trim(), tok = ++this.tok; if (!raw) return;
+    const { q, y } = splitYear(raw), e = this.plugin.store.get(this.id);
+    this.grid.empty(); this.status.setText('Searching…');
+    const { results, errors } = await searchAll(this.plugin.settings, q, this.type.value, y ? raw : '', y);
+    if (tok !== this.tok) return;
+    const list = rankResults(results.filter(r => r.src && r.pid), raw, q, y || (e && e.year) || 0);
+    this.status.setText(list.length ? `${list.length} result${list.length === 1 ? '' : 's'}. Click the right one.${errors.length ? ' · ' + errors.join(' · ') : ''}` : (errors.join(' · ') || 'No results. Try another spelling.'));
+    list.forEach(r => {
+      const now = e && r.src === e.src && r.pid === e.pid, card = this.grid.createDiv({ cls: 'mc-card' + (now ? ' sel' : ''), attr: { tabindex: '0', role: 'button' } });
+      coverEl(card, r);
+      card.createDiv({ cls: 'mc-card-title', text: r.title });
+      card.createDiv({ cls: 'mc-card-meta', text: [now ? 'Current' : '', metaLine(r)].filter(Boolean).join(' · ') });
+      const go = () => { this.close(); this.plugin.rematch(this.id, r); };
+      card.onclick = go;
+      card.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
+    });
+  }
+}
+
+class DayPickModal extends Modal {
+  constructor(app, cb) { super(app); this.cb = cb; }
+  onOpen() {
+    applyGlass(this);
+    this.titleEl.setText('Move to a day');
+    const i = this.contentEl.createEl('input', { type: 'date', cls: 'mc-prompt-input', attr: { 'aria-label': 'Day' } }); i.value = fmt(new Date());
+    const go = () => { if (!DATE_RE.test(i.value)) { new Notice('Pick a valid date.'); return; } this.close(); this.cb(i.value); };
+    i.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    const bar = this.contentEl.createDiv({ cls: 'mc-actions' });
+    bar.createDiv({ cls: 'mc-grow' });
+    bar.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    bar.createEl('button', { text: 'Move', cls: 'mod-cta' }).onclick = go;
+    window.setTimeout(() => i.focus(), 30);
+  }
+  onClose() { this.contentEl.empty(); }
 }
 
 /** Pick the wide image behind the details card: the ones the source has, a link, or a picture from the vault. */
@@ -987,7 +1430,7 @@ class StillPicker extends Modal {
 }
 
 class DayModal extends Modal {
-  constructor(app, plugin, date, filter) { super(app); this.plugin = plugin; this.date = date; this.filter = filter; }
+  constructor(app, plugin, date) { super(app); this.plugin = plugin; this.date = date; }
   onOpen() { sizeModal(this, this.plugin); this.contentEl.addClass('mc-modal'); this.unsub = this.plugin.store.on(() => this.draw()); this.draw(); }
   onClose() { this.unsub && this.unsub(); }
   draw() {
@@ -997,16 +1440,41 @@ class DayModal extends Modal {
     const list = this.plugin.store.dayList(this.date);
     c.createEl('button', { text: '+ Add media', cls: 'mod-cta' }).onclick = () => new AddModal(this.app, this.plugin, this.date).open();
     if (!list.length) { c.createDiv({ cls: 'mc-empty', text: 'Nothing logged on this day yet.' }); return; }
-    const box = c.createDiv({ cls: 'mc-daylist' });
-    list.forEach(e => {
-      const row = box.createDiv({ cls: 'mc-row' });
-      coverEl(row, e, 'mc-thumb');
-      const t = row.createDiv({ cls: 'mc-grow' });
-      t.createDiv({ cls: 'mc-card-title', text: e.title }); t.createDiv({ cls: 'mc-card-meta', text: metaLine(e) });
-      row.onclick = () => new DetailsModal(this.app, this.plugin, e).open();
-      row.addEventListener('contextmenu', ev => entryMenu(this.plugin, ev, e));
-    });
+    dayRows(this.plugin, c, list);
   }
+}
+
+/* ───────────── ```media-calendar``` in a note: what was logged that day ───────────── */
+
+/** The day comes from the block ("2026-12-26" or "today"), or else from the note's file name. It redraws when the calendar changes. */
+class DayBlock extends MarkdownRenderChild {
+  constructor(el, plugin, src, path) {
+    super(el); this.plugin = plugin;
+    const name = String(path || '').split('/').pop(), m = /\d{4}-\d{2}-\d{2}/.exec(src) || (/^\s*today\s*$/i.test(src) ? [fmt(new Date())] : /\d{4}-\d{2}-\d{2}/.exec(name));
+    this.date = m ? m[0] : '';
+  }
+  onload() { this.register(this.plugin.store.on(() => this.draw())); this.draw(); }
+  draw() {
+    const el = this.containerEl, p = this.plugin; el.empty(); el.addClass('mc-block');
+    if (!this.date) { el.createDiv({ cls: 'mc-card-meta', text: 'Write a day in this block, such as 2026-12-26 or today. It isn’t needed when the note’s name contains the date like that.' }); return; }
+    el.createDiv({ cls: 'mc-block-h', text: fmtDay(this.date) });
+    const list = p.store.dayList(this.date);
+    if (!list.length) { el.createDiv({ cls: 'mc-card-meta', text: 'Nothing logged on this day.' }); return; }
+    dayRows(p, el, list);
+  }
+}
+/** Entries as rows: cover, title, details and note. */
+function dayRows(plugin, parent, list) {
+  const box = parent.createDiv({ cls: 'mc-daylist' });
+  list.forEach(e => {
+    const row = box.createDiv({ cls: 'mc-row' });
+    coverEl(row, e, 'mc-thumb');
+    const t = row.createDiv({ cls: 'mc-grow' });
+    t.createDiv({ cls: 'mc-card-title', text: e.title }); t.createDiv({ cls: 'mc-card-meta', text: metaLine(e) });
+    if (e.note) t.createDiv({ cls: 'mc-card-meta mc-row-note', text: e.note });
+    row.onclick = () => new DetailsModal(plugin.app, plugin, e).open();
+    row.addEventListener('contextmenu', ev => entryMenu(plugin, ev, e));
+  });
 }
 
 /* ───────────── calendar view ───────────── */
@@ -1014,7 +1482,7 @@ class DayModal extends Modal {
 class CalView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf); this.plugin = plugin;
-    const n = new Date(); this.year = n.getFullYear(); this.month = n.getMonth(); this.filter = 'All';
+    const n = new Date(); this.year = n.getFullYear(); this.month = n.getMonth(); this.selecting = false; this.sel = new Set();
   }
   getViewType() { return VIEW_TYPE; }
   getDisplayText() { return 'Media Calendar'; }
@@ -1023,13 +1491,14 @@ class CalView extends ItemView {
     const c = this.contentEl; c.empty(); c.addClass('mc-root');
     this.bar = c.createDiv({ cls: 'mc-bar' });
     this.found = c.createDiv({ cls: 'mc-found' });
+    this.selBar = c.createDiv({ cls: 'mc-selbar is-hidden' });
     this.ins = c.createDiv({ cls: 'mc-insights' });
     this.gridEl = c.createDiv({ cls: 'mc-cal' });
     this.buildBar();
     this.unsub = this.plugin.store.on(() => this.refresh());
     this.refresh(true);
   }
-  async onClose() { this.unsub && this.unsub(); }
+  async onClose() { if (this.pickOff) this.pickOff(); this.unsub && this.unsub(); }
   go(dm) { const d = new Date(this.year, this.month + dm, 1); this.year = d.getFullYear(); this.month = d.getMonth(); this.refresh(true); }
   buildBar() {
     const b = this.bar;
@@ -1042,33 +1511,90 @@ class CalView extends ItemView {
     this.yearIn = nav.createEl('input', { type: 'number', cls: 'mc-year' });
     this.yearIn.onchange = () => { const y = parseInt(this.yearIn.value); if (y > 1800 && y < 3000) { this.year = y; this.refresh(true); } };
     this.summary = b.createDiv({ cls: 'mc-summary mc-grow' });
-    this.search = b.createEl('input', { type: 'search', cls: 'mc-find', attr: { placeholder: 'Search logged…' } });
+    this.search = b.createEl('input', { type: 'search', cls: 'mc-find', attr: { placeholder: 'Search logged…', title: 'Titles, people, genres, platforms and notes. Commas combine: nolan, sci-fi' } });
     this.search.oninput = () => this.renderFound();
     const sz = b.createEl('input', { type: 'range', cls: 'mc-size', attr: { min: '24', max: '120', step: '2', title: 'Cover size' } });
     sz.value = String(this.plugin.settings.coverWidth);
     sz.oninput = () => { this.plugin.settings.coverWidth = +sz.value; this.refresh(); };
     sz.onchange = () => this.plugin.saveData(this.plugin.settings);
-    const fs = this.filterSel = b.createEl('select', { cls: 'mc-filter' }); ['All', ...TYPES].forEach(t => fs.createEl('option', { text: t === 'All' ? 'All types' : typeLabel(t), value: t }));
-    fs.onchange = () => { this.filter = fs.value; this.refresh(true); };
+    const w = this.pickWrap = b.createDiv({ cls: 'mc-typepick' });
+    this.pickBtn = w.createEl('button', { cls: 'mc-filter', attr: { title: 'Choose which types to show', 'aria-haspopup': 'true', 'aria-expanded': 'false' } });
+    this.pickList = w.createDiv({ cls: 'mc-typelist is-hidden' }); this.pickBoxes = new Map();
+    TYPES.forEach(t => {
+      const l = this.pickList.createEl('label', { cls: 'mc-check' }), box = l.createEl('input', { type: 'checkbox' }); l.createSpan({ text: typeLabel(t) });
+      box.onchange = () => this.setHidden(TYPES.filter(x => (x === t ? !box.checked : !this.plugin.shows(x))));
+      this.pickBoxes.set(t, box);
+    });
+    this.pickList.createEl('button', { text: 'Show all' }).onclick = () => this.setHidden([]);
+    this.pickBtn.onclick = () => this.openPick(this.pickList.hasClass('is-hidden'));
     const qa = b.createEl('button', { cls: 'mod-cta mc-quick', attr: { 'aria-label': 'Quick add' } });
     setIcon(qa.createSpan('mc-quick-ico'), 'plus'); qa.createSpan({ cls: 'mc-quick-t', text: 'Quick add' });
     qa.onclick = () => new AddModal(this.app, this.plugin, fmt(new Date())).open();
     this.insBtn = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Show or hide the month in review', title: 'Show or hide the month in review' } });
     setIcon(this.insBtn, 'bar-chart-2');
     this.insBtn.onclick = async () => { const s = this.plugin.settings; s.reviewOpen = s.reviewOpen === false; await this.plugin.save(); this.renderInsights(); };
+    this.selBtn = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Select entries', title: 'Select entries', 'aria-pressed': 'false' } });
+    setIcon(this.selBtn, 'check-square');
+    this.selBtn.onclick = () => this.setSelecting(!this.selecting);
     const gear = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Media Calendar settings', title: 'Settings' } });
     setIcon(gear, 'settings');
     gear.onclick = () => this.plugin.openSettings();
   }
+  /* ── which types are shown ── */
+  paintPick() {
+    const p = this.plugin, on = TYPES.filter(t => p.shows(t));
+    this.pickBtn.setText((on.length === TYPES.length ? 'All types' : on.length === 1 ? typeLabel(on[0]) : on.length ? `${on.length} of ${TYPES.length} types` : 'No types') + ' ▾');
+    for (const [t, box] of this.pickBoxes) box.checked = p.shows(t);
+  }
+  setHidden(list) { this.plugin.settings.hiddenTypes = list; this.plugin.save(); this.refresh(true); }
+  openPick(on) {
+    if (this.pickOff) { this.pickOff(); this.pickOff = null; }
+    this.pickList.toggleClass('is-hidden', !on); this.pickBtn.setAttr('aria-expanded', String(on));
+    this.pickList.style.left = '';
+    if (!on) return;
+    const over = this.pickList.getBoundingClientRect().right - this.contentEl.getBoundingClientRect().right + 6; // keep it inside the calendar
+    if (over > 0) this.pickList.style.left = `${-over}px`;
+    const doc = this.pickList.ownerDocument, out = ev => { if (ev.type === 'keydown' ? ev.key === 'Escape' : !this.pickWrap.contains(ev.target)) this.openPick(false); };
+    doc.addEventListener('pointerdown', out, true); doc.addEventListener('keydown', out, true);
+    this.pickOff = () => { doc.removeEventListener('pointerdown', out, true); doc.removeEventListener('keydown', out, true); };
+  }
+  /* ── select several entries: move, change the type or delete them together ── */
+  setSelecting(on) {
+    this.selecting = on; this.sel = new Set();
+    this.contentEl.toggleClass('is-selecting', on); this.selBtn.toggleClass('is-on', on); this.selBtn.setAttr('aria-pressed', String(on));
+    this.contentEl.querySelectorAll('.is-sel').forEach(x => x.classList.remove('is-sel'));
+    this.paintSel();
+  }
+  toggleSel(id) {
+    if (this.sel.has(id)) this.sel.delete(id); else this.sel.add(id);
+    this.gridEl.querySelectorAll('[data-id]').forEach(x => { if (x.dataset.id === id) x.classList.toggle('is-sel', this.sel.has(id)); });
+    this.paintSel();
+  }
+  paintSel() {
+    const b = this.selBar, store = this.plugin.store; b.empty(); b.toggleClass('is-hidden', !this.selecting);
+    if (!this.selecting) return;
+    for (const id of [...this.sel]) if (!store.get(id)) this.sel.delete(id); // deleted meanwhile, perhaps on another device
+    const n = this.sel.size, many = n === 1 ? '1 entry' : `${n} entries`;
+    b.createSpan({ cls: 'mc-grow', text: n ? `${many} selected` : 'Click covers to select them' });
+    const act = (text, cls, fn) => { const x = b.createEl('button', { text, cls }); x.disabled = !n; x.onclick = fn; };
+    const change = async (patch, text) => {
+      const ids = [...this.sel], was = ids.map(id => store.get(id)).filter(Boolean).map(e => [e.id, { ...Object.fromEntries(Object.keys(patch).map(k => [k, e[k]])), order: e.order }]);
+      if (await store.patchMany(ids.map(id => [id, patch]))) { toast(text, () => store.patchMany(was)); this.setSelecting(false); }
+    };
+    act('Move to a day…', '', () => new DayPickModal(this.app, d => change({ date: d }, `Moved ${many} to ${fmtShort(d, true)}.`)).open());
+    act('Change type…', '', ev => { const m = new Menu(); TYPES.forEach(t => m.addItem(i => i.setTitle(typeLabel(t)).onClick(() => change({ type: t }, `Changed ${many} to ${typeLabel(t)}.`)))); m.showAtMouseEvent(ev); });
+    act('Delete', 'mod-warning', async () => { if (await removeWithUndo(store, [...this.sel])) this.setSelecting(false); });
+    b.createEl('button', { text: 'Done' }).onclick = () => this.setSelecting(false);
+  }
   refresh(anim) { // anim: covers and panels arrive with a short cascade (only for a freshly shown month, never for edits)
     this.anim = !!anim;
-    this.monthSel.value = String(this.month); this.yearIn.value = this.year;
+    this.monthSel.value = String(this.month); this.yearIn.value = this.year; this.paintPick(); this.paintSel();
     this.renderGrid(); this.renderSummary(); this.renderFound(); this.renderInsights();
     this.anim = false;
   }
   renderSummary() {
     const pre = `${this.year}-${pad(this.month + 1)}-`;
-    const list = this.plugin.store.entries.filter(e => e.date.startsWith(pre) && (this.filter === 'All' || e.type === this.filter));
+    const list = this.plugin.store.entries.filter(e => e.date.startsWith(pre) && this.plugin.shows(e.type));
     const by = {}; list.forEach(e => { by[e.type] = (by[e.type] || 0) + 1; });
     const parts = Object.entries(by).map(([k, v]) => `${v} ${pluralType(k, v)}`).join(' · ');
     this.summary.setText(`${MONTHS[this.month]}: ${list.length} item${list.length === 1 ? '' : 's'}${parts ? ' — ' + parts : ''}`);
@@ -1079,7 +1605,7 @@ class CalView extends ItemView {
     this.found.show();
     const groups = new Map(); // one row per title, however many days it was logged
     for (const e of this.plugin.store.entries) {
-      if (!(e.title.toLowerCase().includes(q) || (e.info || '').toLowerCase().includes(q))) continue;
+      if (!searchHit(e, q)) continue;
       const k = e.type + '|' + norm(e.title), g = groups.get(k);
       if (g) g.push(e); else groups.set(k, [e]);
     }
@@ -1136,9 +1662,9 @@ class CalView extends ItemView {
   }
   reviewCard(box) {
     const store = this.plugin.store, pre = `${this.year}-${pad(this.month + 1)}-`, dim = new Date(this.year, this.month + 1, 0).getDate();
-    const list = store.entries.filter(e => e.date.startsWith(pre) && (this.filter === 'All' || e.type === this.filter));
+    const list = store.entries.filter(e => e.date.startsWith(pre) && this.plugin.shows(e.type));
     const card = box.createDiv({ cls: 'mc-panel mc-review' });
-    this.panelHead(card, 'sparkles', `${MONTHS[this.month]} ${this.year} in review`, this.filter === 'All' ? '' : this.filter);
+    this.panelHead(card, 'sparkles', `${MONTHS[this.month]} ${this.year} in review`, TYPES.every(t => this.plugin.shows(t)) ? '' : TYPES.filter(t => this.plugin.shows(t)).map(typeLabel).join(', '));
     if (!list.length) { card.createDiv({ cls: 'mc-panel-empty', text: 'Nothing logged this month yet.' }); return; }
 
     const titles = new Map(); // one row per title, however many days it was logged
@@ -1169,12 +1695,13 @@ class CalView extends ItemView {
     const types = Object.entries(by).sort((a, b) => b[1] - a[1]);
     const bar = card.createDiv({ cls: 'mc-typebar' });
     for (const [t, n] of types) bar.createDiv({ cls: 'mc-typeseg', attr: { title: `${n} ${pluralType(t, n)}`, style: `flex:${n};background:hsl(${TYPE_HUE[t] || 0} 55% 52%)` } });
+    const shown = TYPES.filter(t => this.plugin.shows(t)), only = shown.length === 1 ? shown[0] : '';
     const legend = card.createDiv({ cls: 'mc-legend' });
     for (const [t, n] of types) {
-      const l = legend.createSpan({ cls: 'mc-legend-i' + (this.filter === t ? ' on' : ''), attr: { title: 'Click to filter the calendar by this type' } });
+      const l = legend.createSpan({ cls: 'mc-legend-i' + (only === t ? ' on' : ''), attr: { title: 'Click to show only this type, and again to show all' } });
       l.createSpan({ cls: 'mc-dot', attr: { style: `background:hsl(${TYPE_HUE[t] || 0} 55% 52%)` } });
       l.createSpan({ text: `${n} ${pluralType(t, n)}` });
-      l.onclick = () => { this.filter = this.filter === t ? 'All' : t; this.filterSel.value = this.filter; this.refresh(true); };
+      l.onclick = () => this.setHidden(only === t ? [] : TYPES.filter(x => x !== t));
     }
 
     const gc = {}; // genres count once per title
@@ -1189,7 +1716,7 @@ class CalView extends ItemView {
   }
   otdCard(box) {
     const store = this.plugin.store, now = new Date(), md = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`, y0 = now.getFullYear();
-    const hits = store.entries.filter(e => e.date.slice(5) === md && +e.date.slice(0, 4) < y0 && (this.filter === 'All' || e.type === this.filter));
+    const hits = store.entries.filter(e => e.date.slice(5) === md && +e.date.slice(0, 4) < y0 && this.plugin.shows(e.type));
     const card = box.createDiv({ cls: 'mc-panel mc-otd' });
     this.panelHead(card, 'history', 'On this day', now.toLocaleDateString(undefined, { day: 'numeric', month: 'long' }));
     if (!hits.length) { card.createDiv({ cls: 'mc-panel-empty', text: 'Nothing logged on this date in earlier years.' }); return; }
@@ -1206,13 +1733,64 @@ class CalView extends ItemView {
         coverEl(it, e, 'mc-rv-cover');
         const t = it.createDiv({ cls: 'mc-otd-text' });
         t.createDiv({ cls: 'mc-otd-title', text: e.title });
-        t.createDiv({ cls: 'mc-card-meta', text: [e.type, e.info].filter(Boolean).join(' · ') });
+        t.createDiv({ cls: 'mc-card-meta', text: [e.type, epsLabel(e.eps), e.info].filter(Boolean).join(' · ') });
         it.onclick = () => new DetailsModal(this.app, this.plugin, e).open();
         it.addEventListener('contextmenu', ev => entryMenu(this.plugin, ev, e));
       }
     }
   }
-  clearDrop() { this.contentEl.querySelectorAll('.mc-drop-before, .mc-drop-after').forEach(x => x.classList.remove('mc-drop-before', 'mc-drop-after')); }
+  clearDrop() { this.contentEl.querySelectorAll('.mc-drop-before, .mc-drop-after, .mc-day.drop').forEach(x => x.classList.remove('mc-drop-before', 'mc-drop-after', 'drop')); }
+  /** Dragging a cover with the mouse or a pen: onto another day copies or moves it (see settings), onto a cover of the same day puts it before or after that one. */
+  dragDown(ev, hit, e) {
+    if (ev.button !== 0 || ev.pointerType === 'touch' || this.selecting) return;
+    ev.preventDefault(); // no text selection and no native picture drag
+    const doc = hit.ownerDocument, win = doc.defaultView || window, sx = ev.clientX, sy = ev.clientY, st = { hit, e, on: false, ghost: null, target: null, dx: 0, dy: 0 };
+    const move = m => {
+      if (!st.on) {
+        if (Math.hypot(m.clientX - sx, m.clientY - sy) < 6) return;
+        st.on = true;
+        const r = hit.getBoundingClientRect(), g = (st.ghost = hit.cloneNode(true));
+        g.classList.add('mc-ghost'); g.style.width = r.width + 'px'; g.style.height = r.height + 'px';
+        st.dx = sx - r.left; st.dy = sy - r.top;
+        doc.body.appendChild(g);
+        hit.classList.add('dragging'); this.contentEl.classList.add('is-dragging');
+      }
+      m.preventDefault();
+      this.dragMove(st, m);
+    };
+    const swallow = c => { c.stopPropagation(); c.preventDefault(); };
+    const stop = async drop => {
+      doc.removeEventListener('pointermove', move, true); doc.removeEventListener('pointerup', up, true); doc.removeEventListener('pointercancel', cancel, true); doc.removeEventListener('keydown', key, true);
+      if (!st.on) return;
+      doc.addEventListener('click', swallow, true); // the click that ends a drag must not open the entry
+      win.setTimeout(() => doc.removeEventListener('click', swallow, true), 80);
+      st.ghost.remove(); hit.classList.remove('dragging'); this.contentEl.classList.remove('is-dragging'); this.clearDrop();
+      if (drop && st.target) await this.dragEnd(st);
+    };
+    const up = () => stop(true), cancel = () => stop(false), key = k => { if (k.key === 'Escape' && st.on) { k.preventDefault(); k.stopPropagation(); stop(false); } };
+    doc.addEventListener('pointermove', move, true); doc.addEventListener('pointerup', up, true); doc.addEventListener('pointercancel', cancel, true); doc.addEventListener('keydown', key, true);
+  }
+  dragMove(st, m) {
+    const x = m.clientX, y = m.clientY, box = this.gridEl, b = box.getBoundingClientRect();
+    st.ghost.style.left = Math.round(x - st.dx) + 'px'; st.ghost.style.top = Math.round(y - st.dy) + 'px';
+    if (y < b.top + 50) box.scrollTop -= 14; else if (y > b.bottom - 50) box.scrollTop += 14; // near the edge: scroll
+    this.clearDrop(); st.target = null;
+    const inside = el => { const r = el.getBoundingClientRect(); return x >= r.left && x < r.right && y >= r.top && y < r.bottom; };
+    const cell = inside(box) && [...box.querySelectorAll('.mc-day')].find(inside);
+    if (!cell) return;
+    if (cell.dataset.date !== st.e.date) { st.target = { date: cell.dataset.date }; cell.classList.add('drop'); return; }
+    const over = [...cell.querySelectorAll('[data-id]')].filter(c => c.dataset.id !== st.e.id && inside(c)).sort((p, q) => (parseInt(q.style.zIndex, 10) || 0) - (parseInt(p.style.zIndex, 10) || 0))[0]; // the frontmost of overlapping covers
+    if (!over) return;
+    const r = over.getBoundingClientRect(), after = x > r.left + r.width / 2;
+    st.target = { id: over.dataset.id, after }; over.classList.add(after ? 'mc-drop-after' : 'mc-drop-before');
+  }
+  async dragEnd(st) {
+    const p = this.plugin, store = p.store, t = st.target, e = store.get(st.e.id);
+    if (!e) return;
+    if (t.id) { await this.reorderStack(e.date, store.byDate(x => p.shows(x)).get(e.date) || [], e.id, t.id, t.after); return; }
+    if (p.settings.dragAction === 'move') await updateWithUndo(store, e.id, { date: t.date }, `Moved “${e.title}” to ${fmtShort(t.date, true)}.`);
+    else await copyWithUndo(store, e, t.date);
+  }
   async reorderStack(ds, items, srcId, targetId, after) {
     const src = items.find(x => x.id === srcId); if (!src) return;
     const rest = items.filter(x => x.id !== srcId), at = rest.findIndex(x => x.id === targetId); if (at < 0) return;
@@ -1227,7 +1805,6 @@ class CalView extends ItemView {
     this.contentEl.style.setProperty('--mc-cover-w', cw + 'px');
     const mon = this.plugin.settings.weekStartsMonday, max = Math.max(1, this.plugin.settings.maxCovers | 0);
     const stacked = this.plugin.settings.stackCovers !== false;
-    this.drag = null;
     const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']; if (mon) names.push(names.shift());
     const head = g.createDiv({ cls: 'mc-grid mc-head' }); names.forEach(n => head.createDiv({ text: n }));
     const first = new Date(this.year, this.month, 1);
@@ -1235,10 +1812,10 @@ class CalView extends ItemView {
     const dim = new Date(this.year, this.month + 1, 0).getDate();
     const weeks = Math.ceil((off + dim) / 7);
     const grid = g.createDiv({ cls: 'mc-grid mc-body' }); if (this.anim) grid.addClass('mc-arrive'); grid.style.gridTemplateRows = `repeat(${weeks}, minmax(${Math.round(stacked ? cw * 1.5 + 52 : cw * 3 + 34)}px, 1fr))`;
-    const map = this.plugin.store.byDate(this.filter), today = fmt(new Date());
+    const map = this.plugin.store.byDate(t => this.plugin.shows(t)), today = fmt(new Date());
     for (let i = 0; i < weeks * 7; i++) {
       const d = new Date(this.year, this.month, 1 - off + i), ds = fmt(d), items = map.get(ds) || [];
-      const cell = grid.createDiv({ cls: 'mc-day' + (d.getMonth() !== this.month ? ' other' : '') + (ds === today ? ' today' : '') });
+      const cell = grid.createDiv({ attr: { 'data-date': ds }, cls: 'mc-day' + (d.getMonth() !== this.month ? ' other' : '') + (ds === today ? ' today' : '') });
       if (this.anim) cell.style.setProperty('--mc-d', String(i));
       const h = cell.createDiv({ cls: 'mc-day-h' });
       h.createSpan({ cls: 'mc-num', text: String(d.getDate()) });
@@ -1253,40 +1830,14 @@ class CalView extends ItemView {
         const host = stacked ? covers.createDiv({ cls: 'mc-slot' }) : covers; // the slot stays put while its card lifts, so hovering doesn't flicker
         const el = coverEl(host, e), hit = stacked ? host : el;
         if (stacked) host.style.zIndex = String(shown.length - idx);
-        hit.setAttr('title', `${e.title} (${e.type})`);
-        hit.onclick = ev => { ev.stopPropagation(); new DetailsModal(this.app, this.plugin, e).open(); };
+        hit.setAttr('title', `${e.title} (${[e.type, epsLabel(e.eps)].filter(Boolean).join(', ')})`);
+        hit.dataset.id = e.id; if (this.sel.has(e.id)) hit.addClass('is-sel');
+        hit.onclick = ev => { ev.stopPropagation(); if (this.selecting) { this.toggleSel(e.id); return; } new DetailsModal(this.app, this.plugin, e).open(); };
         hit.addEventListener('contextmenu', ev => entryMenu(this.plugin, ev, e));
-        hit.draggable = true;
-        hit.addEventListener('dragstart', ev => { this.drag = { id: e.id, date: e.date }; hit.addClass('dragging'); ev.dataTransfer.setData('text/mc-id', e.id); ev.dataTransfer.effectAllowed = 'copyMove'; });
-        hit.addEventListener('dragend', () => { this.drag = null; hit.removeClass('dragging'); this.clearDrop(); });
-        // Dropping on a card of the same day reorders; anything else bubbles up to the day cell (copy to that day).
-        const sameDay = () => this.drag && this.drag.date === e.date && this.drag.id !== e.id;
-        const isAfter = ev => { const r = hit.getBoundingClientRect(); return ev.clientX > r.left + r.width / 2; };
-        hit.addEventListener('dragover', ev => {
-          if (!sameDay()) return;
-          ev.preventDefault(); ev.stopPropagation(); ev.dataTransfer.dropEffect = 'move';
-          this.clearDrop(); hit.addClass(isAfter(ev) ? 'mc-drop-after' : 'mc-drop-before');
-        });
-        hit.addEventListener('drop', async ev => {
-          if (!sameDay()) return;
-          ev.preventDefault(); ev.stopPropagation();
-          const id = this.drag.id, after = isAfter(ev); this.clearDrop(); this.drag = null;
-          await this.reorderStack(ds, items, id, e.id, after);
-        });
+        hit.addEventListener('pointerdown', ev => this.dragDown(ev, hit, e));
       });
       if (hidden > 0) covers.createDiv({ cls: 'mc-more', text: `+${hidden}` });
-      cell.onclick = () => new DayModal(this.app, this.plugin, ds, this.filter).open();
-      cell.addEventListener('dragover', ev => { if (this.drag && this.drag.date === ds) return; if (ev.dataTransfer.types.includes('text/mc-id')) { ev.preventDefault(); ev.dataTransfer.dropEffect = this.plugin.settings.dragAction === 'move' ? 'move' : 'copy'; cell.addClass('drop'); } });
-      cell.addEventListener('dragleave', () => cell.removeClass('drop'));
-      cell.addEventListener('drop', async ev => {
-        ev.preventDefault(); cell.removeClass('drop');
-        const src = this.plugin.store.entries.find(x => x.id === ev.dataTransfer.getData('text/mc-id'));
-        if (!src) return;
-        if (src.date === ds) return; // same day: drop onto another card to reorder
-        if (this.plugin.settings.dragAction === 'move') { // setting: dragging onto another day moves the entry
-          if (await this.plugin.store.update(src.id, { date: ds })) new Notice(`Moved “${src.title}” to ${ds}`);
-        } else if (await this.plugin.store.add({ ...src, date: ds })) new Notice(`Duplicated “${src.title}” to ${ds}`);
-      });
+      cell.onclick = () => { if (!this.selecting) new DayModal(this.app, this.plugin, ds).open(); };
     }
   }
 }
@@ -1365,7 +1916,7 @@ class SettingsTab extends PluginSettingTab {
       .addDropdown(d => d.addOption('copy', 'Duplicate it').addOption('move', 'Move it').setValue(p.settings.dragAction === 'move' ? 'move' : 'copy')
         .onChange(async v => { p.settings.dragAction = v === 'move' ? 'move' : 'copy'; await p.save(); }));
     this.head(c, 'Insights', 'The strip above the calendar.');
-    new Setting(c).setName('Month in review').setDesc('Distinct titles, days with something, busiest day, revisits, a type breakdown, top genres and the most logged titles for the month on screen.')
+    new Setting(c).setName('Month in review').setDesc('Distinct titles, days with something, busiest day, revisits, a type breakdown and top genres for the month on screen.')
       .addToggle(t => t.setValue(p.settings.showReview !== false).onChange(async v => { p.settings.showReview = v; await p.save(); redraw(); }));
     new Setting(c).setName('On this day').setDesc('What you logged on today’s date in earlier years.')
       .addToggle(t => t.setValue(p.settings.showOnThisDay !== false).onChange(async v => { p.settings.showOnThisDay = v; await p.save(); redraw(); }));
@@ -1408,14 +1959,14 @@ class SettingsTab extends PluginSettingTab {
 
   tabData(c) {
     const p = this.plugin;
-    this.head(c, 'Data file', 'Your whole calendar is one JSON file in the vault, so it syncs with the vault and stays when you uninstall the plugin. A safety copy (.bak.json) is made once per session.');
+    this.head(c, 'Data file', 'Your whole calendar is one JSON file in the vault, so it syncs with the vault and stays when you uninstall the plugin. A safety copy (.bak.json) is made once per session. Changes made on another device while the calendar is open are combined with yours.');
     new Setting(c).setName('Data file').setDesc('Vault path of the JSON database. Changing it loads (or creates) that file; the old one is left untouched.')
       .addText(t => { // applied on blur/Enter, not per keystroke, so partial paths never create stray files
         t.setPlaceholder(DEFAULTS.dataPath).setValue(p.settings.dataPath);
-        t.inputEl.addEventListener('change', async () => { p.settings.dataPath = t.getValue().trim() || DEFAULTS.dataPath; await p.save(); p.store.load(); });
+        t.inputEl.addEventListener('change', async () => { p.settings.dataPath = t.getValue().trim() || DEFAULTS.dataPath; await p.save(); await p.store.load(); this.paint(); });
       });
     new Setting(c).setName('Reload data from file').setDesc(`${p.store.entries.length} entries loaded from ${p.store.path}. Use this after editing the file by hand.`)
-      .addButton(b => b.setButtonText('Reload').onClick(async () => { await p.store.load(); this.paint(); }));
+      .addButton(b => b.setButtonText('Reload').onClick(async () => { await p.store.load(true); this.paint(); }));
     this.head(c, 'Support');
     new Setting(c).setName('Buy me a coffee').setDesc('Optional. If this plugin is useful to you, you can buy me a coffee. Nothing is locked behind it.')
       .addButton(b => b.setButtonText('Buy me a coffee').onClick(() => { window.open(SUPPORT_URL, '_blank'); }));
@@ -1432,16 +1983,19 @@ module.exports = class MediaCalendarPlugin extends Plugin {
     this.addRibbonIcon('calendar-days', 'Open Media Calendar', () => this.openView());
     this.addCommand({ id: 'open', name: 'Open calendar', callback: () => this.openView() });
     this.addCommand({ id: 'quick-add', name: 'Quick add media for today', callback: () => new AddModal(this.app, this, fmt(new Date())).open() });
-    this.addCommand({ id: 'reload', name: 'Reload data from file', callback: () => this.store.load() });
+    this.addCommand({ id: 'reload', name: 'Reload data from file', callback: () => this.store.load(true) });
     this.addCommand({ id: 'fetch-info', name: 'Fetch info for entries that have none', callback: () => this.enrichAll(false) });
     this.addSettingTab(new SettingsTab(this.app, this));
-    this.registerEvent(this.app.vault.on('modify', f => { if (f.path === this.store.path && !this.store.selfWrite) this.store.load(); }));
+    for (const ev of ['modify', 'create']) this.registerEvent(this.app.vault.on(ev, f => { if (this.store.file && f.path === this.store.file) this.store.load(); })); // our own saves are recognised and skipped
+    try { this.registerMarkdownCodeBlockProcessor('media-calendar', (src, el, ctx) => { ctx.addChild(new DayBlock(el, this, src, ctx.sourcePath)); }); } catch (e) { console.error('Media Calendar: the media-calendar block is not available.', e); }
     this.applyLook();
     this.app.workspace.onLayoutReady(() => this.store.load());
   }
   onunload() { document.body.classList.remove('mc-no-frost'); }
   applyLook() { document.body.classList.toggle('mc-no-frost', this.settings.frosted === false); }
   save() { return this.saveData(this.settings); }
+  /** Is this type ticked in the calendar's type list? */
+  shows(type) { return !(this.settings.hiddenTypes || []).includes(type); }
   openSettings() { try { this.app.setting.open(); this.app.setting.openTabById(this.manifest.id); } catch (e) { new Notice('Open Settings → Media Calendar'); } }
   async openView() {
     let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -1457,20 +2011,34 @@ module.exports = class MediaCalendarPlugin extends Plugin {
     if (n && n.src && n.pid && this.settings.fetchInfo !== false) this.enrich(n.id, true);
     return n;
   }
-  async enrich(id, quiet) {
+  /** also: other entries of the same title that get the same details. */
+  async enrich(id, quiet, also) {
     const e = this.store.entries.find(x => x.id === id); if (!e || !e.src || !e.pid) return false;
     try {
-      const d = await fetchDetails(this.settings, e.src, e.pid);
+      const d = await fetchDetails(this.settings, e.src, e.pid), list = [];
       if (!d) return false;
-      const patch = { d: { ...(e.d || {}), ...d } };
-      if (!e.coverUrl && d.coverUrl) patch.coverUrl = d.coverUrl;
-      if (!e.year && d.year) patch.year = d.year;
-      return await this.store.update(id, patch);
+      for (const i of [id, ...(also || [])]) {
+        const x = this.store.get(i); if (!x || x.src !== e.src || x.pid !== e.pid) continue; // deleted, or matched to something else meanwhile
+        const patch = { d: { ...(x.d || {}), ...d } };
+        if (!x.coverUrl && d.coverUrl) patch.coverUrl = d.coverUrl;
+        if (!x.year && d.year) patch.year = d.year;
+        list.push([i, patch]);
+      }
+      return await this.store.patchMany(list);
     } catch (err) {
       console.warn('Media Calendar: could not fetch info for', e.title, err);
       if (!quiet) new Notice(`Couldn’t fetch info: ${err.message}`);
       return false;
     }
+  }
+  /** Matches an entry, and every other day of the same title, to another online title. Covers and stills you chose yourself stay. */
+  async rematch(id, r) {
+    const e = this.store.get(id); if (!e) return;
+    const list = this.store.sameTitle(e), ids = list.map(x => x.id), keys = ['src', 'pid', 'title', 'year', 'type', 'coverUrl', 'd', 'noMatch'];
+    const patch = x => ({ src: r.src, pid: r.pid, title: r.title, year: r.year || null, type: r.type, coverUrl: x.customCover ? x.coverUrl : r.coverUrl || '', d: r.seed, noMatch: undefined });
+    if (!(await this.store.patchMany(list.map(x => [x.id, patch(x)])))) return;
+    toast(`Matched to “${r.title}”${r.year ? ` (${r.year})` : ''}${ids.length > 1 ? ` on ${ids.length} entries` : ''}.`, () => this.store.patchMany(list.map(x => [x.id, Object.fromEntries(keys.map(k => [k, x[k]]))])));
+    if (this.settings.fetchInfo !== false) await this.enrich(id, true, ids.filter(x => x !== id));
   }
   /** One title's info, again: uses the source it was picked from, or finds one by name. */
   async refreshInfo(id) {
