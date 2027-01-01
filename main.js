@@ -6,7 +6,7 @@ const TYPES = ['Book', 'Movie', 'TV', 'Anime', 'Game', 'Podcast', 'Other']; // a
 const LEGACY_TYPE = { Comic: 'Book', Manga: 'Book' }; // books, comics and manga are one type now; older entries are folded in when the file loads
 const TYPE_LABEL = { Book: 'Books & Comics' };
 const typeLabel = t => TYPE_LABEL[t] || t;
-const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, coverShapes: true, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '', lbxUser: '', lbxAuto: true, lbxSeen: null };
+const DEFAULTS = { dataPath: 'Media/media-cache.json', tmdbKey: '', rawgKey: '', weekStartsMonday: false, maxCovers: 6, coverWidth: 44, coverShapes: true, modalWidth: 900, modalBlur: 10, stackCovers: true, dragAction: 'copy', diary: false, googleKey: '', igdbClientId: '', igdbClientSecret: '', fetchInfo: true, stills: true, frosted: true, showReview: true, showOnThisDay: true, reviewOpen: !Platform.isPhone, hiddenTypes: [], dataSeen: '', lbxUser: '', lbxAuto: true, lbxSeen: null };
 const SUPPORT_URL = 'https://buymeacoffee.com/arnavratan'; // optional support link shown in settings
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -708,7 +708,7 @@ function rankResults(list, raw, q, y) {
   return list.sort((a, b) => score.get(b) - score.get(a));
 }
 
-/** Searching what you logged: title, type, year, genres, people, platform, episodes, details and notes. Built once per entry (a changed entry is a new object). */
+/** Searching what you logged: title, type, year, genres, people, platform, episodes, details and notes; a podcast episode also by its show. Built once per entry (a changed entry is a new object). */
 const SEARCH_IX = new WeakMap();
 function searchIndex(e) {
   let ix = SEARCH_IX.get(e);
@@ -716,7 +716,7 @@ function searchIndex(e) {
     const d = e.d || {}, people = [d.directors, d.creators, d.writers, d.artists, d.cast, d.developers, d.publishers, d.studios, d.network].flat().filter(Boolean);
     ix = {
       title: e.title.toLowerCase(),
-      tags: [typeLabel(e.type), e.type, e.year, (d.genres || []).join(' '), e.platform, epsLabel(e.eps), e.info, e.note].filter(Boolean).join(' ').toLowerCase(),
+      tags: [typeLabel(e.type), pluralType(e.type, 2), e.year, (d.genres || []).join(' '), d.network, e.platform, epsLabel(e.eps), e.info, e.note].filter(Boolean).join(' ').toLowerCase(),
       names: people.map(n => ' ' + String(n).toLowerCase()),
     };
     SEARCH_IX.set(e, ix);
@@ -830,7 +830,15 @@ function coverEl(parent, e, cls) {
 }
 const SAME_PLURAL = new Set(['Manga', 'TV', 'Anime', 'Other']); // read the same in the plural
 const pluralType = (t, n) => (n === 1 || SAME_PLURAL.has(t) ? t : t + 's');
-const metaLine = e => [e.type, e.year, e.platform, epsLabel(e.eps), e.info || (e.eps ? '' : e.sub)].filter(Boolean).join(' · ');
+const metaLine = e => [e.type, e.year, e.platform, epsLabel(e.eps), splitInfo(e.info).rest || (e.eps || e.info ? '' : e.sub)].filter(Boolean).join(' · ');
+const AGAIN_WORD = /^(rewatch|re-?read|replay)$/i;
+/** "Rewatch · vol. 4" → whether it was a repeat, and what else the details say. */
+const splitInfo = info => { const l = String(info || '').split(' · ').filter(Boolean); return { again: l.find(x => AGAIN_WORD.test(x)) || '', rest: l.filter(x => !AGAIN_WORD.test(x)).join(' · ') }; };
+/** Two circling arrows for a rewatch, reread or replay. The word shows when you point at it, and screen readers say it. */
+function againMark(parent, info) {
+  const { again } = splitInfo(info); if (!again) return;
+  setIcon(parent.createSpan({ cls: 'mc-again', attr: { title: again, role: 'img', 'aria-label': again } }), 'refresh-cw');
+}
 
 /* ───────────── modals ───────────── */
 
@@ -1109,8 +1117,9 @@ class DetailsModal extends Modal {
     this.containerEl.addClass('mc-detail-container');
     applyGlass(this);
     // Info arrives a moment after an entry is added: redraw only when something this card shows has changed (so typing in the edit form is never wiped).
-    this.unsub = this.plugin.store.on(() => { const e = this.entry; if (!e) { this.close(); return; } if (this.sigOf(e) !== this.sig) this.render(); });
+    this.unsub = this.plugin.store.on(() => { const e = this.entry; if (!e) { this.close(); return; } if (this.sigOf(e) !== this.sig && !this.dirty) this.render(); }); // the edit form is kept while there is something typed in it
     this.render();
+    this.plugin.fillInfo(this.id);
   }
   onClose() { this.saveNote(); this.closed = true; if (this.unsub) this.unsub(); this.contentEl.empty(); }
 
@@ -1172,7 +1181,8 @@ class DetailsModal extends Modal {
     if (d.rating) meta.createSpan({ text: `★ ${d.rating}/${d.ratingMax || 10}`, attr: { title: `Rating on ${SRC_NAME[e.src] || 'the online source'}` } });
     if (e.platform) meta.createSpan({ text: e.platform });
     if (e.eps) meta.createSpan({ text: epsLabel(e.eps) });
-    if (e.info) meta.createSpan({ text: e.info });
+    const { rest } = splitInfo(e.info); if (rest) meta.createSpan({ text: rest });
+    againMark(meta, e.info);
     const pill = meta.createSpan({ cls: 'mc-pill is-on', attr: { title: 'The day this entry is logged on' } });
     setIcon(pill.createSpan(), 'calendar-days'); pill.createSpan({ text: fmtDay(e.date) });
 
@@ -1184,7 +1194,6 @@ class DetailsModal extends Modal {
     const side2 = (icon, text, fn) => { const b = act.createEl('button', { cls: 'mc-act-btn' }); setIcon(b.createSpan('mc-log-ico'), icon); b.createSpan({ text }); b.addEventListener('click', fn); };
     if (isShow(e.type)) side2('list-checks', e.eps ? 'Edit episodes…' : 'Add episodes…', () => EpisodesModal.show(this.app, p, this.entry || e));
     if (!NO_INFO.has(e.type)) side2('search', 'Change match…', () => new MatchModal(this.app, p, e.id).open());
-    if (e.src && !e.d) act.createSpan({ cls: 'mc-d-note', text: p.settings.fetchInfo === false ? 'Info lookup is off in settings.' : 'Info not fetched yet. Use ⋯ → Refresh info.' });
 
     if (d.overview) {
       const ov = body.createDiv({ cls: 'mc-d-overview', text: d.overview, attr: { title: 'Click to expand' } });
@@ -1227,9 +1236,9 @@ class DetailsModal extends Modal {
     let show = all;
     if (all.length > 12) { show = all.slice(0, 11); if (!show.includes(e)) show.push(e); show.sort((a, b) => a.date.localeCompare(b.date)); }
     for (const x of show) {
-      const label = fmtShort(x.date, true) + (x.eps ? ` · ${epsLabel(x.eps)}` : '') + (x.info ? ` · ${x.info}` : '');
-      if (x === e) { wrap.createSpan({ cls: 'mc-tag is-current', text: label, attr: { title: 'This entry' } }); continue; }
-      const chip = wrap.createSpan({ cls: 'mc-tag mc-tag-link', text: label, attr: { title: 'Open this entry' } });
+      const label = fmtShort(x.date, true) + (x.eps ? ` · ${epsLabel(x.eps)}` : '') + (splitInfo(x.info).rest ? ` · ${splitInfo(x.info).rest}` : '');
+      if (x === e) { againMark(wrap.createSpan({ cls: 'mc-tag is-current', text: label, attr: { title: 'This entry' } }), x.info); continue; }
+      const chip = wrap.createSpan({ cls: 'mc-tag mc-tag-link', text: label, attr: { title: 'Open this entry' } }); againMark(chip, x.info);
       chip.addEventListener('click', () => { this.close(); new DetailsModal(this.app, p, x).open(); });
     }
     if (all.length > show.length) wrap.createSpan({ cls: 'mc-tag-more', text: `+${all.length - show.length} more` });
@@ -1239,6 +1248,7 @@ class DetailsModal extends Modal {
     const p = this.plugin, d = e.d || {}, ed = body.createEl('details', { cls: 'mc-d-edit' });
     if (this.editOpen) ed.open = true;
     ed.addEventListener('toggle', () => { this.editOpen = ed.open; });
+    this.dirty = false; for (const ev of ['input', 'change']) ed.addEventListener(ev, () => { this.dirty = true; });
     ed.createEl('summary', { text: 'Edit details' });
     const field = (label, el) => { const r = ed.createDiv({ cls: 'mc-efield' }); r.createEl('label', { text: label }); r.appendChild(el); return el; };
     const title = field('Title', createEl('input', { type: 'text' })); title.value = e.title;
@@ -1257,8 +1267,8 @@ class DetailsModal extends Modal {
     };
     bar.createDiv({ cls: 'mc-grow' });
     bar.createEl('button', { text: 'Save', cls: 'mod-cta' }).onclick = async () => {
-      const patch = { title: title.value, type: type.value, date: date.value, info: info.value, coverUrl: cover.value, platform: type.value === 'Game' ? plat.get() : '' };
-      if (cover.value.trim() !== (e.coverUrl || '')) patch.customCover = !!cover.value.trim();
+      const patch = { title: title.value, type: type.value, date: date.value, info: info.value, platform: type.value === 'Game' ? plat.get() : '' };
+      if (cover.value.trim() !== (e.coverUrl || '')) { patch.coverUrl = cover.value; patch.customCover = !!cover.value.trim(); } // left alone: a cover that arrived meanwhile stays
       if (await updateWithUndo(p.store, this.id, patch, 'Saved.')) { if (!this.closed) { this.sig = ''; this.render(); } }
     };
   }
@@ -1483,7 +1493,7 @@ function dayRows(plugin, parent, list) {
     const row = box.createDiv({ cls: 'mc-row' });
     coverEl(row, e, 'mc-thumb');
     const t = row.createDiv({ cls: 'mc-grow' });
-    t.createDiv({ cls: 'mc-card-title', text: e.title }); t.createDiv({ cls: 'mc-card-meta', text: metaLine(e) });
+    t.createDiv({ cls: 'mc-card-title', text: e.title }); t.createDiv({ cls: 'mc-card-meta', text: metaLine(e) }); againMark(t.lastElementChild, e.info);
     if (e.note) t.createDiv({ cls: 'mc-card-meta mc-row-note', text: e.note });
     row.onclick = () => new DetailsModal(plugin.app, plugin, e).open();
     row.addEventListener('contextmenu', ev => entryMenu(plugin, ev, e));
@@ -1496,82 +1506,194 @@ class CalView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf); this.plugin = plugin;
     const n = new Date(); this.year = n.getFullYear(); this.month = n.getMonth(); this.selecting = false; this.sel = new Set();
+    this.yearOn = false; this.picked = ''; this.dy = null;
   }
   getViewType() { return VIEW_TYPE; }
   getDisplayText() { return 'Media Calendar'; }
   getIcon() { return 'calendar-days'; }
   async onOpen() {
     const c = this.contentEl; c.empty(); c.addClass('mc-root');
+    this.headEl = c.createDiv({ cls: 'mc-top' });
     this.bar = c.createDiv({ cls: 'mc-bar' });
     this.found = c.createDiv({ cls: 'mc-found' });
     this.selBar = c.createDiv({ cls: 'mc-selbar is-hidden' });
+    this.noneEl = c.createDiv({ cls: 'mc-none is-hidden', attr: { role: 'status' } });
     this.ins = c.createDiv({ cls: 'mc-insights' });
-    this.gridEl = c.createDiv({ cls: 'mc-cal' });
-    this.buildBar();
+    this.mainEl = c.createDiv({ cls: 'mc-main' }); // scrolls in the month view; the diary and the year scroll inside the calendar
+    this.gridEl = this.mainEl.createDiv({ cls: 'mc-cal' });
+    this.sizeRow = this.mainEl.createDiv({ cls: 'mc-sizerow' });
+    this.otd = this.mainEl.createDiv({ cls: 'mc-otd-wrap' });
+    this.buildTop(); this.buildBar(); this.buildSearch();
+    this.gridEl.addEventListener('scroll', () => { if (this.diary && !this.dyT) this.dyT = window.requestAnimationFrame(() => { this.dyT = 0; this.diarySync(); }); }, { passive: true });
     this.unsub = this.plugin.store.on(() => this.refresh());
     this.refresh(true);
   }
-  async onClose() { if (this.pickOff) this.pickOff(); this.unsub && this.unsub(); }
-  go(dm) { const d = new Date(this.year, this.month + dm, 1); this.year = d.getFullYear(); this.month = d.getMonth(); this.refresh(true); }
+  async onClose() { window.clearTimeout(this.sbT); window.clearTimeout(this.runT); if (this.pickOff) this.pickOff(); this.openMonths(false); this.dropDiary(); this.unsub && this.unsub(); }
+  /** Previous or next: a month, or a year in the year view. */
+  go(dm) {
+    this.picked = '';
+    if (this.yearOn) { this.year += dm; this.refresh(true); return; }
+    if (this.diary) { this.diaryGo(dm); return; }
+    const d = new Date(this.year, this.month + dm, 1); this.toMonth(d.getFullYear(), d.getMonth());
+  }
+  toMonth(y, m) { this.picked = ''; this.year = y; this.month = m; this.refresh(true); }
+  /** A round button with an icon. */
+  iconBtn(parent, icon, label, fn) {
+    const b = parent.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': label, title: label } });
+    setIcon(b, icon);
+    b.onclick = fn;
+    return b;
+  }
+  /** The first row: the title, then search, add, more and settings. */
+  buildTop() {
+    const h = this.headEl;
+    h.createEl('h1', { cls: 'mc-h1', text: 'Calendar' });
+    h.createDiv({ cls: 'mc-grow' });
+    this.searchBtn = this.iconBtn(h, 'search', 'Search (or just start typing)', () => {
+      if (!this.searchPop.hasClass('is-open')) this.openSearch(); else if (this.search.value) this.search.focus(); else this.closeSearch();
+    });
+    this.searchBtn.addClass('mc-search-btn');
+    const acts = h.createDiv({ cls: 'mc-acts' });
+    this.addBtn = this.iconBtn(acts, 'plus', 'Add for today', () => new AddModal(this.app, this.plugin, fmt(new Date())).open());
+    this.moreBtn = this.iconBtn(acts, 'more-horizontal', 'More', () => this.moreMenu());
+    this.iconBtn(acts, 'settings', 'Media Calendar settings', () => this.plugin.openSettings());
+  }
+  moreMenu() {
+    const p = this.plugin, s = p.settings, m = new Menu(), add = (t, icon, fn) => m.addItem(i => i.setTitle(t).setIcon(icon).onClick(fn));
+    if (!this.diary && !this.yearOn) {
+      if (s.showReview !== false) add(s.reviewOpen !== false ? 'Hide month in review' : 'Show month in review', 'bar-chart-2', async () => { s.reviewOpen = s.reviewOpen === false; await p.save(); this.renderInsights(); });
+      add(s.showOnThisDay !== false ? 'Hide on this day' : 'Show on this day', 'history', async () => { s.showOnThisDay = s.showOnThisDay === false; await p.save(); this.renderInsights(); });
+      m.addSeparator();
+    }
+    add('Import from Letterboxd…', 'download', () => new LetterboxdModal(this.app, p).open());
+    if (p.lbx.user) add('Refresh from Letterboxd', 'refresh-cw', () => p.lbx.sync(false));
+    const r = this.moreBtn.getBoundingClientRect();
+    m.showAtPosition({ x: r.left, y: r.bottom + 4 }, this.moreBtn.ownerDocument);
+  }
+  paintLbx() { if (this.moreBtn) this.moreBtn.toggleClass('is-busy', this.plugin.lbx.busy); }
+  /* ── search: a bar that floats at the bottom. It opens from its button, or when you start typing, and goes away when it is emptied ── */
+  buildSearch() {
+    const c = this.contentEl, doc = c.ownerDocument, pop = (this.searchPop = c.createDiv({ cls: 'mc-searchpop is-hidden' }));
+    setIcon(pop.createSpan({ cls: 'mc-sb-ico' }), 'search');
+    const inp = (this.search = pop.createEl('input', { type: 'text', cls: 'mc-sb-input', attr: { placeholder: 'Search titles, genres, people, podcasts, platforms', 'aria-label': 'Search the calendar', title: 'Commas combine: nolan, sci-fi', spellcheck: 'false', autocomplete: 'off' } }));
+    if (!MOBILE) pop.createEl('kbd', { cls: 'mc-sb-kbd', text: 'esc' });
+    else { const x = pop.createEl('button', { cls: 'mc-sb-x', attr: { 'aria-label': 'Clear search' } }); setIcon(x, 'x'); x.onclick = () => this.closeSearch(); }
+    inp.addEventListener('input', () => {
+      window.clearTimeout(this.runT);
+      if (!inp.value) this.closeSearch(); else this.runT = window.setTimeout(() => this.runSearch(), 120);
+    });
+    inp.addEventListener('keydown', ev => {
+      if (ev.isComposing) return;
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); this.closeSearch(); }
+      else if (ev.key === 'Enter') { ev.preventDefault(); this.runSearch(); inp.blur(); }
+      else if (ev.key === 'Backspace' && !inp.value) { ev.preventDefault(); this.closeSearch(); }
+    });
+    inp.addEventListener('blur', () => window.setTimeout(() => { if (!inp.value && doc.activeElement !== inp) this.closeSearch(); }, 150));
+    this.registerDomEvent(doc, 'keydown', ev => this.typeToSearch(ev));
+    if (Platform.isPhone) { // Obsidian's navigation bar goes away while the keyboard is up, so the bar can sit right on the keyboard
+      const win = doc.defaultView || window, kb = on => () => c.toggleClass('is-kb', on);
+      for (const n of ['keyboardWillShow', 'keyboardDidShow']) this.registerDomEvent(win, n, kb(true));
+      for (const n of ['keyboardWillHide', 'keyboardDidHide']) this.registerDomEvent(win, n, kb(false));
+    }
+  }
+  openSearch(seed) {
+    const pop = this.searchPop, inp = this.search;
+    window.clearTimeout(this.sbT);
+    pop.removeClass('is-hidden', 'is-leaving'); void pop.offsetWidth; // so that it slides in
+    pop.addClass('is-open'); this.contentEl.addClass('is-searching');
+    if (seed) { inp.value += seed; this.runSearch(); }
+    inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+  /** Clears the search and slides the bar away. */
+  closeSearch() {
+    const pop = this.searchPop, inp = this.search;
+    if (!pop.hasClass('is-open')) return;
+    window.clearTimeout(this.runT);
+    inp.value = '';
+    pop.removeClass('is-open'); pop.addClass('is-leaving'); this.contentEl.removeClass('is-searching');
+    this.sbT = window.setTimeout(() => { pop.removeClass('is-leaving'); pop.addClass('is-hidden'); }, 200);
+    if (inp.ownerDocument.activeElement === inp) inp.blur();
+    this.runSearch();
+  }
+  /** Show what the search box asks for (nothing happens when that is already on screen). */
+  runSearch() {
+    window.clearTimeout(this.runT);
+    const q = this.search.value.trim().toLowerCase();
+    if (q === (this.shownQ || '')) return;
+    this.shownQ = q; this.searchBtn.toggleClass('is-on', !!q);
+    if (this.diary || this.yearOn) this.renderBody(true); else this.renderFound();
+  }
+  /** Start typing anywhere in the calendar and the search bar opens with what you typed. */
+  typeToSearch(ev) {
+    if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (this.app.workspace.getActiveViewOfType(CalView) !== this) return;
+    if (this.contentEl.ownerDocument.querySelector('.modal-container, .menu') || this.monPop) return;
+    const t = ev.target, inp = this.search;
+    if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (this.searchPop.hasClass('is-open')) {
+      if (ev.key === 'Escape') { ev.preventDefault(); this.closeSearch(); return; }
+      if (ev.key === 'Backspace') {
+        ev.preventDefault(); inp.value = inp.value.slice(0, -1);
+        if (inp.value) { this.runSearch(); this.openSearch(); } else this.closeSearch();
+        return;
+      }
+    }
+    if (ev.key.length !== 1 || ev.key === ' ') return;
+    ev.preventDefault(); this.openSearch(ev.key);
+  }
+  /** The second row: the month, then which types to show, the views and selecting. The cover size sits under the calendar. */
   buildBar() {
-    const b = this.bar;
-    const nav = b.createDiv({ cls: 'mc-nav' });
-    nav.createEl('button', { text: '‹', attr: { 'aria-label': 'Previous month' } }).onclick = () => this.go(-1);
-    nav.createEl('button', { text: 'Today' }).onclick = () => { const n = new Date(); this.year = n.getFullYear(); this.month = n.getMonth(); this.refresh(true); };
-    nav.createEl('button', { text: '›', attr: { 'aria-label': 'Next month' } }).onclick = () => this.go(1);
-    this.monthSel = nav.createEl('select'); MONTHS.forEach((m, i) => this.monthSel.createEl('option', { text: m, value: String(i) }));
-    this.monthSel.onchange = () => { this.month = +this.monthSel.value; this.refresh(true); };
-    this.yearIn = nav.createEl('input', { type: 'number', cls: 'mc-year' });
-    this.yearIn.onchange = () => { const y = parseInt(this.yearIn.value); if (y > 1800 && y < 3000) { this.year = y; this.refresh(true); } };
-    this.summary = b.createDiv({ cls: 'mc-summary mc-grow' });
-    this.search = b.createEl('input', { type: 'search', cls: 'mc-find', attr: { placeholder: 'Search logged…', title: 'Titles, people, genres, platforms and notes. Commas combine: nolan, sci-fi' } });
-    this.search.oninput = () => this.renderFound();
-    const sz = b.createEl('input', { type: 'range', cls: 'mc-size', attr: { min: '24', max: '120', step: '2', title: 'Cover size' } });
-    sz.value = String(this.plugin.settings.coverWidth);
-    sz.oninput = () => { this.plugin.settings.coverWidth = +sz.value; this.refresh(); };
-    sz.onchange = () => this.plugin.saveData(this.plugin.settings);
+    const b = this.bar, nav = b.createDiv({ cls: 'mc-nav' });
+    this.prevBtn = this.iconBtn(nav, 'chevron-left', 'Previous month', () => this.go(-1));
+    this.monWrap = nav.createDiv({ cls: 'mc-mon' });
+    this.monBtn = this.monWrap.createEl('button', { cls: 'mc-monbtn', attr: { title: 'Choose month', 'aria-haspopup': 'true', 'aria-expanded': 'false' } });
+    this.monText = this.monBtn.createSpan(); setIcon(this.monBtn.createSpan({ cls: 'mc-monico' }), 'chevron-down');
+    this.monBtn.onclick = () => this.openMonths(!this.monPop);
+    this.nextBtn = this.iconBtn(nav, 'chevron-right', 'Next month', () => this.go(1));
+    nav.createEl('button', { cls: 'mc-btn', text: 'Today' }).onclick = () => { const n = new Date(); this.toMonth(n.getFullYear(), n.getMonth()); };
+    b.createDiv({ cls: 'mc-grow' });
     const w = this.pickWrap = b.createDiv({ cls: 'mc-typepick' });
-    this.pickBtn = w.createEl('button', { cls: 'mc-filter', attr: { title: 'Choose which types to show', 'aria-haspopup': 'true', 'aria-expanded': 'false' } });
+    this.pickBtn = w.createEl('button', { cls: 'mc-btn', attr: { title: 'Choose which types to show', 'aria-haspopup': 'true', 'aria-expanded': 'false' } });
     this.pickList = w.createDiv({ cls: 'mc-typelist is-hidden' }); this.pickBoxes = new Map();
     TYPES.forEach(t => {
       const l = this.pickList.createEl('label', { cls: 'mc-check' }), box = l.createEl('input', { type: 'checkbox' }); l.createSpan({ text: typeLabel(t) });
       box.onchange = () => this.setHidden(TYPES.filter(x => (x === t ? !box.checked : !this.plugin.shows(x))));
       this.pickBoxes.set(t, box);
     });
-    this.pickList.createEl('button', { text: 'Show all' }).onclick = () => this.setHidden([]);
+    this.allBtn = this.pickList.createEl('button', { cls: 'mc-btn', text: 'Unselect all' });
+    this.allBtn.onclick = () => this.setHidden(TYPES.every(t => this.plugin.shows(t)) ? [...TYPES] : []);
     this.pickBtn.onclick = () => this.openPick(this.pickList.hasClass('is-hidden'));
-    const qa = b.createEl('button', { cls: 'mod-cta mc-quick', attr: { 'aria-label': 'Quick add' } });
-    setIcon(qa.createSpan('mc-quick-ico'), 'plus'); qa.createSpan({ cls: 'mc-quick-t', text: 'Quick add' });
-    qa.onclick = () => new AddModal(this.app, this.plugin, fmt(new Date())).open();
-    this.insBtn = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Show or hide the month in review', title: 'Show or hide the month in review' } });
-    setIcon(this.insBtn, 'bar-chart-2');
-    this.insBtn.onclick = async () => { const s = this.plugin.settings; s.reviewOpen = s.reviewOpen === false; await this.plugin.save(); this.renderInsights(); };
-    this.selBtn = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Select entries', title: 'Select entries', 'aria-pressed': 'false' } });
-    setIcon(this.selBtn, 'check-square');
-    this.selBtn.onclick = () => this.setSelecting(!this.selecting);
-    this.lbxBtn = b.createEl('button', { cls: 'mc-icon-btn mc-lbx-btn', attr: { 'aria-label': 'Refresh from Letterboxd', title: 'Refresh from Letterboxd' } });
-    setIcon(this.lbxBtn, 'refresh-cw');
-    this.lbxBtn.onclick = () => this.plugin.lbx.sync(false);
-    this.paintLbx();
-    const gear = b.createEl('button', { cls: 'mc-icon-btn', attr: { 'aria-label': 'Media Calendar settings', title: 'Settings' } });
-    setIcon(gear, 'settings');
-    gear.onclick = () => this.plugin.openSettings();
+    this.diaryBtn = this.iconBtn(b, 'list', 'Diary view', () => this.setView(this.diary ? 'month' : 'diary'));
+    this.yearBtn = this.iconBtn(b, 'calendar-range', 'Year view', () => this.setView(this.yearOn ? 'month' : 'year'));
+    this.selBtn = this.iconBtn(b, 'check-square', 'Select entries', () => this.setSelecting(!this.selecting));
+    this.selBtn.setAttr('aria-pressed', 'false');
+    setIcon(this.sizeRow.createSpan({ cls: 'mc-sizeico' }), 'image');
+    const sz = this.sizeRow.createEl('input', { type: 'range', cls: 'mc-size', attr: { min: '24', max: '120', step: '2', title: 'Cover size', 'aria-label': 'Cover size' } });
+    sz.value = String(this.plugin.settings.coverWidth);
+    sz.oninput = () => { this.plugin.settings.coverWidth = +sz.value; this.refresh(); };
+    sz.onchange = () => this.plugin.saveData(this.plugin.settings);
   }
-  paintLbx() { if (!this.lbxBtn) return; this.lbxBtn.toggleClass('is-hidden', !this.plugin.lbx.user); this.lbxBtn.toggleClass('is-busy', this.plugin.lbx.busy); }
   /* ── which types are shown ── */
   paintPick() {
     const p = this.plugin, on = TYPES.filter(t => p.shows(t));
     this.pickBtn.setText((on.length === TYPES.length ? 'All types' : on.length === 1 ? typeLabel(on[0]) : on.length ? `${on.length} of ${TYPES.length} types` : 'No types') + ' ▾');
     for (const [t, box] of this.pickBoxes) box.checked = p.shows(t);
+    this.allBtn.setText(on.length === TYPES.length ? 'Unselect all' : 'Select all');
+    this.pickBtn.toggleClass('is-on', on.length < TYPES.length);
+    // with every type off the calendar looks empty: say why, so it is never mistaken for lost entries
+    const n = p.store.entries.length, x = this.noneEl; x.empty(); x.toggleClass('is-hidden', !!on.length);
+    if (on.length) return;
+    x.createSpan({ cls: 'mc-grow', text: 'Every type is hidden.' + (n ? ` Your ${n === 1 ? 'entry is' : `${n.toLocaleString()} entries are`} still saved.` : '') });
+    x.createEl('button', { cls: 'mc-btn', text: 'Show all types' }).onclick = () => this.setHidden([]);
   }
   setHidden(list) { this.plugin.settings.hiddenTypes = list; this.plugin.save(); this.refresh(true); }
   openPick(on) {
     if (this.pickOff) { this.pickOff(); this.pickOff = null; }
     this.pickList.toggleClass('is-hidden', !on); this.pickBtn.setAttr('aria-expanded', String(on));
-    this.pickList.style.left = '';
+    this.pickList.style.right = '';
     if (!on) return;
-    const over = this.pickList.getBoundingClientRect().right - this.contentEl.getBoundingClientRect().right + 6; // keep it inside the calendar
-    if (over > 0) this.pickList.style.left = `${-over}px`;
+    const cut = this.contentEl.getBoundingClientRect().left + 6 - this.pickList.getBoundingClientRect().left; // it lines up with the button's right edge; keep it inside the calendar
+    if (cut > 0) this.pickList.style.right = `${-cut}px`;
     const doc = this.pickList.ownerDocument, out = ev => { if (ev.type === 'keydown' ? ev.key === 'Escape' : !this.pickWrap.contains(ev.target)) this.openPick(false); };
     doc.addEventListener('pointerdown', out, true); doc.addEventListener('keydown', out, true);
     this.pickOff = () => { doc.removeEventListener('pointerdown', out, true); doc.removeEventListener('keydown', out, true); };
@@ -1594,7 +1716,7 @@ class CalView extends ItemView {
     for (const id of [...this.sel]) if (!store.get(id)) this.sel.delete(id); // deleted meanwhile, perhaps on another device
     const n = this.sel.size, many = n === 1 ? '1 entry' : `${n} entries`;
     b.createSpan({ cls: 'mc-grow', text: n ? `${many} selected` : 'Click covers to select them' });
-    const act = (text, cls, fn) => { const x = b.createEl('button', { text, cls }); x.disabled = !n; x.onclick = fn; };
+    const act = (text, cls, fn) => { const x = b.createEl('button', { text, cls: 'mc-btn ' + cls }); x.disabled = !n; x.onclick = fn; };
     const change = async (patch, text) => {
       const ids = [...this.sel], was = ids.map(id => store.get(id)).filter(Boolean).map(e => [e.id, { ...Object.fromEntries(Object.keys(patch).map(k => [k, e[k]])), order: e.order }]);
       if (await store.patchMany(ids.map(id => [id, patch]))) { toast(text, () => store.patchMany(was)); this.setSelecting(false); }
@@ -1602,24 +1724,192 @@ class CalView extends ItemView {
     act('Move to a day…', '', () => new DayPickModal(this.app, d => change({ date: d }, `Moved ${many} to ${fmtShort(d, true)}.`)).open());
     act('Change type…', '', ev => { const m = new Menu(); TYPES.forEach(t => m.addItem(i => i.setTitle(typeLabel(t)).onClick(() => change({ type: t }, `Changed ${many} to ${typeLabel(t)}.`)))); m.showAtMouseEvent(ev); });
     act('Delete', 'mod-warning', async () => { if (await removeWithUndo(store, [...this.sel])) this.setSelecting(false); });
-    b.createEl('button', { text: 'Done' }).onclick = () => this.setSelecting(false);
+    b.createEl('button', { cls: 'mc-btn', text: 'Done' }).onclick = () => this.setSelecting(false);
   }
   refresh(anim) { // anim: covers and panels arrive with a short cascade (only for a freshly shown month, never for edits)
     this.anim = !!anim;
-    this.monthSel.value = String(this.month); this.yearIn.value = this.year; this.paintPick(); this.paintSel();
-    this.renderGrid(); this.renderSummary(); this.renderFound(); this.renderInsights();
+    this.paintView(); this.paintPick(); this.paintSel();
+    this.renderBody(this.anim); this.renderFound(); this.renderInsights();
     this.anim = false;
   }
-  renderSummary() {
-    const pre = `${this.year}-${pad(this.month + 1)}-`;
-    const list = this.plugin.store.entries.filter(e => e.date.startsWith(pre) && this.plugin.shows(e.type));
-    const by = {}; list.forEach(e => { by[e.type] = (by[e.type] || 0) + 1; });
-    const parts = Object.entries(by).map(([k, v]) => `${v} ${pluralType(k, v)}`).join(' · ');
-    this.summary.setText(`${MONTHS[this.month]}: ${list.length} item${list.length === 1 ? '' : 's'}${parts ? ' — ' + parts : ''}`);
+  /* ── three views: the month, the diary (one line per entry) and the year ── */
+  get diary() { return !!this.plugin.settings.diary && !this.yearOn; }
+  async setView(view) {
+    const s = this.plugin.settings, diary = view === 'diary', save = !!s.diary !== diary;
+    this.yearOn = view === 'year'; this.picked = ''; s.diary = diary;
+    if (this.yearOn && this.selecting) this.setSelecting(false); // nothing to select in the year
+    this.gridEl.scrollTop = this.mainEl.scrollTop = 0; this.refresh(true);
+    if (save) await this.plugin.save();
+  }
+  paintView() {
+    const unit = this.yearOn ? 'year' : 'month', c = this.contentEl;
+    c.toggleClass('is-diary', this.diary); c.toggleClass('is-year', this.yearOn);
+    for (const [b, w] of [[this.prevBtn, 'Previous'], [this.nextBtn, 'Next']]) { b.setAttr('aria-label', `${w} ${unit}`); b.setAttr('title', `${w} ${unit}`); }
+    for (const [b, on, name] of [[this.diaryBtn, this.diary, 'Diary view'], [this.yearBtn, this.yearOn, 'Year view']]) {
+      b.toggleClass('is-on', on); b.setAttr('aria-pressed', String(on)); b.setAttr('aria-label', name); b.setAttr('title', on ? 'Back to the month' : name);
+    }
+    this.selBtn.disabled = this.yearOn;
+    this.paintTitle();
+  }
+  paintTitle() { this.monText.setText(this.yearOn ? String(this.year) : `${MONTHS[this.month]} ${this.year}`); }
+  renderBody(jump) {
+    if (this.diary) { this.renderDiary(jump); return; }
+    this.dropDiary();
+    if (this.yearOn) this.renderYear(); else this.renderGrid();
+  }
+  /** The month picker: a year of months, the ones with something in them stand out. */
+  openMonths(on) {
+    if (this.monOff) { this.monOff(); this.monOff = null; }
+    if (this.monPop) { this.monPop.remove(); this.monPop = null; }
+    this.monBtn.setAttr('aria-expanded', String(!!on));
+    if (!on) return;
+    const pop = (this.monPop = this.monWrap.createDiv({ cls: 'mc-monpop' })), doc = pop.ownerDocument, now = new Date(), key = (y, m) => `${y}-${pad(m + 1)}`, cur = key(now.getFullYear(), now.getMonth());
+    const have = new Set(this.plugin.store.entries.filter(e => this.plugin.shows(e.type)).map(e => e.date.slice(0, 7)));
+    let year = this.year;
+    const pick = (y, m) => { this.openMonths(false); this.yearOn = false; this.toMonth(y, m); };
+    const draw = () => {
+      pop.empty();
+      const h = pop.createDiv({ cls: 'mc-monhead' });
+      const arrow = (text, label, d) => { const b = h.createEl('button', { cls: 'mc-monarrow', text, attr: { 'aria-label': label, title: label } }); b.onclick = () => { year += d; draw(); pop.querySelectorAll('.mc-monarrow')[d < 0 ? 0 : 1].focus({ preventScroll: true }); }; };
+      arrow('‹', 'Previous year', -1); h.createSpan({ cls: 'mc-monyear', text: String(year) }); arrow('›', 'Next year', 1);
+      const g = pop.createDiv({ cls: 'mc-mongrid' });
+      MONTHS.forEach((name, m) => {
+        const ym = key(year, m), sel = !this.yearOn && year === this.year && m === this.month;
+        g.createEl('button', { cls: 'mc-monm' + (have.has(ym) ? ' has-data' : '') + (ym === cur ? ' is-current' : '') + (sel ? ' is-selected' : ''), text: name.slice(0, 3), attr: { 'aria-label': `${name} ${year}` } }).onclick = () => pick(year, m);
+      });
+      if (this.yearOn || cur !== key(this.year, this.month)) pop.createEl('button', { cls: 'mc-montoday', text: 'Jump to this month' }).onclick = () => pick(now.getFullYear(), now.getMonth());
+    };
+    draw();
+    const over = pop.getBoundingClientRect().right - this.contentEl.getBoundingClientRect().right + 6; // keep it inside the calendar
+    if (over > 0) pop.style.left = `${-over}px`;
+    const out = ev => {
+      if (ev.type !== 'keydown') { if (!this.monWrap.contains(ev.target)) this.openMonths(false); return; }
+      if (ev.key === 'Escape') { ev.stopPropagation(); ev.preventDefault(); this.openMonths(false); this.monBtn.focus({ preventScroll: true }); }
+    };
+    doc.addEventListener('pointerdown', out, true); doc.addEventListener('keydown', out, true);
+    this.monOff = () => { doc.removeEventListener('pointerdown', out, true); doc.removeEventListener('keydown', out, true); };
+  }
+  /** The entries a view shows: the chosen types, narrowed by the search. */
+  viewList() {
+    const q = this.search.value.trim().toLowerCase();
+    return this.plugin.store.entries.filter(e => this.plugin.shows(e.type) && (!q || searchHit(e, q)));
+  }
+  /* ── the year: twelve small months, the days with something in them stand out ── */
+  /** From the year to a month, with the day you chose marked. */
+  openDay(y, m, ds) {
+    this.yearOn = false; this.year = y; this.month = m; this.picked = ds; this.gridEl.scrollTop = this.mainEl.scrollTop = 0; this.refresh(true);
+    const cell = ds && [...this.gridEl.querySelectorAll('.mc-day')].find(x => x.dataset.date === ds);
+    if (cell) { cell.addClass('is-fresh'); cell.scrollIntoView({ block: 'nearest' }); }
+  }
+  renderYear() {
+    const g = this.gridEl, y = this.year, mon = !!this.plugin.settings.weekStartsMonday, today = fmt(new Date()), days = new Map();
+    let n = 0;
+    g.empty();
+    for (const e of this.viewList()) if (+e.date.slice(0, 4) === y) { n++; if (days.has(e.date)) days.get(e.date).push(e); else days.set(e.date, [e]); }
+    const wrap = g.createDiv({ cls: 'mc-yr' }), q = !!this.search.value.trim();
+    wrap.createDiv({ cls: 'mc-yr-n', text: `${n.toLocaleString()} ${q ? (n === 1 ? 'match' : 'matches') : n === 1 ? 'entry' : 'entries'}` });
+    const grid = wrap.createDiv({ cls: 'mc-yr-grid' });
+    for (let m = 0; m < 12; m++) {
+      const dim = new Date(y, m + 1, 0).getDate(), off = (new Date(y, m, 1).getDay() - (mon ? 1 : 0) + 7) % 7;
+      const card = grid.createDiv({ cls: 'mc-yr-m' }), name = card.createEl('button', { cls: 'mc-yr-h', text: MONTHS[m], attr: { title: `Open ${MONTHS[m]} ${y}` } }), box = card.createDiv({ cls: 'mc-yr-days' });
+      name.onclick = () => this.openDay(y, m, '');
+      for (let d = 1; d <= dim; d++) {
+        const ds = `${y}-${pad(m + 1)}-${pad(d)}`, list = days.get(ds), cls = 'mc-yr-d' + (ds === today ? ' is-today' : '');
+        const cell = list ? box.createEl('button', { cls: cls + ' has-data', text: String(d) }) : box.createDiv({ cls, text: String(d) });
+        if (d === 1) cell.style.gridColumnStart = String(off + 1);
+        if (!list) continue;
+        name.addClass('has-data');
+        const names = [...new Set(list.map(e => e.title))], tip = names.slice(0, 4).join(', ') + (names.length > 4 ? ` +${names.length - 4} more` : '');
+        cell.setAttr('title', tip); cell.setAttr('aria-label', `${d} ${MONTHS[m]} ${y}: ${tip}`);
+        cell.onclick = () => this.openDay(y, m, ds);
+      }
+    }
+  }
+  /* ── the diary: every entry on its own line, newest first ── */
+  dropDiary() { if (this.dyIO) { this.dyIO.disconnect(); this.dyIO = null; } this.dy = null; }
+  setMonth(ym) { const [y, m] = ym.split('-').map(Number); this.year = y; this.month = m - 1; this.paintTitle(); }
+  renderDiary(jump) {
+    const g = this.gridEl, keep = g.scrollTop, had = jump || !this.dy ? 0 : this.dy.n, q = this.search.value.trim();
+    this.dropDiary(); g.empty();
+    const list = this.viewList().sort((a, b) => b.date.localeCompare(a.date) || stackSort(a, b)), box = g.createDiv({ cls: 'mc-dy' });
+    if (!list.length) { box.createDiv({ cls: 'mc-empty', text: q ? 'Nothing in your calendar matches.' : 'Nothing logged yet.' }); return; }
+    const head = box.createDiv({ cls: 'mc-dy-row mc-dy-head' });
+    for (const [k, t] of [['m', 'Month'], ['d', 'Day'], ['t', 'Title'], ['y', 'Released'], ['r', 'Rewatch'], ['e', '']]) head.createDiv({ cls: 'mc-dy-' + k, text: t });
+    const body = box.createDiv({ cls: 'mc-dy-body' }), end = box.createDiv({ cls: 'mc-dy-end' });
+    this.dy = { list, head, body, n: 0 };
+    this.diaryMore(Math.max(had, 80));
+    this.dyIO = new IntersectionObserver(es => { if (this.dy && es.some(x => x.isIntersecting)) this.diaryMore(this.dy.n + 80); }, { root: g, rootMargin: '1500px 0px' });
+    this.dyIO.observe(end);
+    if (!jump) g.scrollTop = keep;
+    else if (q) { g.scrollTop = 0; this.dyAt = 0; this.setMonth(list[0].date.slice(0, 7)); } else this.diaryJump();
+  }
+  /** Draw the rows up to number n (a long diary is drawn as you scroll). */
+  diaryMore(n) {
+    const dy = this.dy, p = this.plugin, to = Math.min(n, dy.list.length);
+    for (; dy.n < to; dy.n++) {
+      const e = dy.list[dy.n], prev = dy.list[dy.n - 1], [y, m, d] = e.date.split('-'), newM = !prev || prev.date.slice(0, 7) !== e.date.slice(0, 7), { again, rest } = splitInfo(e.info);
+      const row = dy.body.createDiv({ cls: 'mc-dy-row' + (newM ? ' is-first' : '') + (this.selecting && this.sel.has(e.id) ? ' is-sel' : ''), attr: { tabindex: '0', 'data-id': e.id } });
+      const mo = row.createDiv({ cls: 'mc-dy-m' });
+      if (newM) {
+        mo.createDiv({ text: MONTHS[+m - 1].slice(0, 3), attr: { title: `${MONTHS[+m - 1]} ${y}` } });
+        if (!prev || prev.date.slice(0, 4) !== y) mo.createDiv({ cls: 'mc-dy-yr', text: y }); // only where a year begins in the list
+      }
+      row.createDiv({ cls: 'mc-dy-d', text: d });
+      const t = row.createDiv({ cls: 'mc-dy-t' });
+      coverEl(t, e, 'mc-mini');
+      const tt = t.createDiv({ cls: 'mc-dy-tt' });
+      tt.createDiv({ cls: 'mc-dy-n', text: e.title, attr: { title: e.title } });
+      const sub = tt.createDiv({ cls: 'mc-card-meta mc-dy-s', text: [e.type, epsLabel(e.eps), e.platform, rest].filter(Boolean).join(' · ') });
+      if (e.year) sub.createSpan({ cls: 'mc-dy-sy', text: ` · ${e.year}` }); // where there is no room for the Released column
+      row.createDiv({ cls: 'mc-dy-y', text: String(e.year || '') });
+      const r = row.createDiv({ cls: 'mc-dy-r' });
+      if (again) { r.setAttr('title', again); r.setAttr('aria-label', again); setIcon(r, 'refresh-cw'); }
+      const ed = row.createDiv({ cls: 'mc-dy-e' });
+      const btn = (icon, label, cls, fn) => { const b = ed.createEl('button', { cls: 'mc-dy-b ' + cls, attr: { 'aria-label': label, title: label } }); setIcon(b, icon); b.onclick = ev => { ev.stopPropagation(); if (this.selecting) this.toggleSel(e.id); else fn(ev); }; };
+      btn('pencil', 'Edit this entry', 'is-pen', () => { const w = new DetailsModal(this.app, p, e); w.editOpen = true; w.open(); window.setTimeout(() => { const f = w.contentEl.querySelector('.mc-d-edit'); if (f) f.scrollIntoView({ block: 'nearest' }); }, 60); });
+      btn('more-horizontal', 'More', '', ev => entryMenu(p, ev, e));
+      const open = () => { if (this.selecting) this.toggleSel(e.id); else new DetailsModal(this.app, p, e).open(); };
+      row.onclick = open;
+      row.addEventListener('keydown', ev => { if (ev.target === row && ev.key === 'Enter') { ev.preventDefault(); open(); } });
+      row.addEventListener('contextmenu', ev => entryMenu(p, ev, e));
+    }
+  }
+  diaryEdge() { return this.gridEl.getBoundingClientRect().top + this.dy.head.offsetHeight + 1; } // below the headings, which stay in view
+  /** Scroll to the chosen month, or the nearest one with something in it (earlier first). */
+  diaryJump() {
+    const dy = this.dy, g = this.gridEl, want = `${this.year}-${pad(this.month + 1)}`, was = g.scrollTop; if (!dy) return null;
+    let i = dy.list.findIndex(e => e.date.slice(0, 7) <= want);
+    if (i < 0) { const last = dy.list[dy.list.length - 1].date.slice(0, 7); i = dy.list.findIndex(e => e.date.slice(0, 7) === last); }
+    if (i === 0) g.scrollTop = 0;
+    else { this.diaryMore(i + 60); g.scrollTop += dy.body.children[i].getBoundingClientRect().top - this.diaryEdge(); }
+    this.setMonth(dy.list[i].date.slice(0, 7));
+    this.dyAt = g.scrollTop;
+    return { row: dy.body.children[i], moved: Math.abs(g.scrollTop - was) > 2 };
+  }
+  /** Nothing to scroll (the newest or oldest month, or a short list): the month's first row lights up, so a step is never silent. */
+  diaryBlink(row) { if (row && row.animate) row.animate([{ backgroundColor: 'color-mix(in srgb, var(--interactive-accent) 32%, transparent)' }, { backgroundColor: 'transparent' }], { duration: 700, easing: 'ease-out' }); }
+  /** The month in the toolbar follows what you have scrolled to. */
+  diarySync() {
+    const dy = this.dy, g = this.gridEl;
+    if (!this.diary || !dy || !dy.n || Math.abs(g.scrollTop - this.dyAt) < 3) return;
+    this.dyAt = -9;
+    const r = dy.body.firstElementChild.getBoundingClientRect(); if (!r.height) return;
+    const i = Math.max(0, Math.min(dy.n - 1, Math.floor((this.diaryEdge() - r.top) / r.height + 0.3))), ym = dy.list[i].date.slice(0, 7);
+    if (ym !== `${this.year}-${pad(this.month + 1)}`) this.setMonth(ym);
+  }
+  /** Previous or next month that has something in it. */
+  diaryGo(dm) {
+    if (!this.dy) return;
+    const cur = `${this.year}-${pad(this.month + 1)}`, all = [...new Set(this.dy.list.map(e => e.date.slice(0, 7)))]; // newest first
+    const to = dm < 0 ? all.find(m => m < cur) : all.filter(m => m > cur).pop();
+    if (to) this.setMonth(to);
+    const at = this.diaryJump();
+    if (at && !at.moved) this.diaryBlink(at.row);
   }
   renderFound() {
     const q = this.search.value.trim().toLowerCase(); this.found.empty();
-    if (!q) { this.found.hide(); return; }
+    if (!q || this.diary || this.yearOn) { // those views narrow themselves
+      this.found.hide(); return; }
     this.found.show();
     const groups = new Map(); // one row per title, however many days it was logged
     for (const e of this.plugin.store.entries) {
@@ -1629,7 +1919,8 @@ class CalView extends ItemView {
     }
     const rows = [...groups.values()].map(l => l.sort((a, b) => a.date.localeCompare(b.date)))
       .sort((a, b) => b[b.length - 1].date.localeCompare(a[a.length - 1].date)).slice(0, 24);
-    if (!rows.length) { this.found.createDiv({ cls: 'mc-empty', text: 'No logged entries match.' }); return; }
+    if (!rows.length) { this.found.createDiv({ cls: 'mc-empty', text: 'Nothing in your calendar matches.' }); return; }
+    this.found.createDiv({ cls: 'mc-found-h', text: `${rows.length}${rows.length === 24 ? '+' : ''} ${rows.length === 1 ? 'title' : 'titles'} in your calendar, with the days you logged them` });
     for (const list of rows) {
       const latest = list[list.length - 1], days = [...new Set(list.map(e => e.date))];
       const r = this.found.createDiv({ cls: 'mc-hit' });
@@ -1663,14 +1954,14 @@ class CalView extends ItemView {
       });
     });
   }
-  /* ── insights: "month in review" for the month on screen, "on this day" for today in earlier years ── */
+  /* ── insights: "month in review" above the month on screen, "on this day" (today in earlier years) under the calendar ── */
   renderInsights() {
     const s = this.plugin.settings, box = this.ins; box.empty();
-    const showRev = s.showReview !== false && s.reviewOpen !== false, showOtd = s.showOnThisDay !== false, open = showRev || showOtd;
-    box.toggleClass('is-hidden', !open); box.toggleClass('mc-arrive', !!this.anim && open);
-    if (this.insBtn) { this.insBtn.toggleClass('is-on', showRev); this.insBtn.toggleClass('is-hidden', s.showReview === false); }
+    const month = !this.diary && !this.yearOn, showRev = month && s.showReview !== false && s.reviewOpen !== false, showOtd = month && s.showOnThisDay !== false, otd = this.otd; otd.empty();
+    box.toggleClass('is-hidden', !showRev); box.toggleClass('mc-arrive', !!this.anim && showRev);
+    otd.toggleClass('is-hidden', !showOtd);
     if (showRev) this.reviewCard(box);
-    if (showOtd) this.otdCard(box);
+    if (showOtd) this.otdCard(otd);
   }
   panelHead(card, icon, title, sub) {
     const h = card.createDiv({ cls: 'mc-panel-h' });
@@ -1736,7 +2027,11 @@ class CalView extends ItemView {
     const store = this.plugin.store, now = new Date(), md = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`, y0 = now.getFullYear();
     const hits = store.entries.filter(e => e.date.slice(5) === md && +e.date.slice(0, 4) < y0 && this.plugin.shows(e.type));
     const card = box.createDiv({ cls: 'mc-panel mc-otd' });
-    this.panelHead(card, 'history', 'On this day', now.toLocaleDateString(undefined, { day: 'numeric', month: 'long' }));
+    const h = card.createDiv({ cls: 'mc-otd-h' });
+    setIcon(h.createSpan({ cls: 'mc-otd-ico' }), 'history');
+    const tt = h.createDiv();
+    tt.createDiv({ cls: 'mc-otd-t', text: 'On this day' });
+    tt.createDiv({ cls: 'mc-otd-sub', text: now.toLocaleDateString(undefined, { day: 'numeric', month: 'long' }) });
     if (!hits.length) { card.createDiv({ cls: 'mc-panel-empty', text: 'Nothing logged on this date in earlier years.' }); return; }
     const years = new Map();
     hits.sort((a, b) => b.date.localeCompare(a.date) || stackSort(a, b)).forEach(e => { const y = +e.date.slice(0, 4); if (!years.has(y)) years.set(y, []); years.get(y).push(e); });
@@ -1744,14 +2039,14 @@ class CalView extends ItemView {
       const row = card.createDiv({ cls: 'mc-otd-row' });
       const lab = row.createDiv({ cls: 'mc-otd-y', attr: { title: 'Show this day on the calendar' } });
       lab.createDiv({ text: String(y) }); lab.createEl('small', { text: y0 - y === 1 ? '1 year ago' : `${y0 - y} years ago` });
-      lab.onclick = () => { this.year = y; this.month = now.getMonth(); this.refresh(true); };
+      lab.onclick = () => { this.mainEl.scrollTop = 0; this.openDay(y, now.getMonth(), items[0].date); };
       const list = row.createDiv({ cls: 'mc-otd-items' });
       for (const e of items) {
         const it = list.createDiv({ cls: 'mc-otd-item' });
         coverEl(it, e, 'mc-rv-cover');
         const t = it.createDiv({ cls: 'mc-otd-text' });
         t.createDiv({ cls: 'mc-otd-title', text: e.title });
-        t.createDiv({ cls: 'mc-card-meta', text: [e.type, epsLabel(e.eps), e.info].filter(Boolean).join(' · ') });
+        t.createDiv({ cls: 'mc-card-meta', text: [e.type, epsLabel(e.eps), splitInfo(e.info).rest].filter(Boolean).join(' · ') }); againMark(t.lastElementChild, e.info);
         it.onclick = () => new DetailsModal(this.app, this.plugin, e).open();
         it.addEventListener('contextmenu', ev => entryMenu(this.plugin, ev, e));
       }
@@ -1789,7 +2084,7 @@ class CalView extends ItemView {
     doc.addEventListener('pointermove', move, true); doc.addEventListener('pointerup', up, true); doc.addEventListener('pointercancel', cancel, true); doc.addEventListener('keydown', key, true);
   }
   dragMove(st, m) {
-    const x = m.clientX, y = m.clientY, box = this.gridEl, b = box.getBoundingClientRect();
+    const x = m.clientX, y = m.clientY, box = this.diary ? this.gridEl : this.mainEl, b = box.getBoundingClientRect();
     st.ghost.style.left = Math.round(x - st.dx) + 'px'; st.ghost.style.top = Math.round(y - st.dy) + 'px';
     if (y < b.top + 50) box.scrollTop -= 14; else if (y > b.bottom - 50) box.scrollTop += 14; // near the edge: scroll
     this.clearDrop(); st.target = null;
@@ -1833,7 +2128,7 @@ class CalView extends ItemView {
     const map = this.plugin.store.byDate(t => this.plugin.shows(t)), today = fmt(new Date());
     for (let i = 0; i < weeks * 7; i++) {
       const d = new Date(this.year, this.month, 1 - off + i), ds = fmt(d), items = map.get(ds) || [];
-      const cell = grid.createDiv({ attr: { 'data-date': ds }, cls: 'mc-day' + (d.getMonth() !== this.month ? ' other' : '') + (ds === today ? ' today' : '') });
+      const cell = grid.createDiv({ attr: { 'data-date': ds }, cls: 'mc-day' + (d.getMonth() !== this.month ? ' other' : '') + (ds === today ? ' today' : '') + (ds === this.picked && d.getMonth() === this.month ? ' is-picked' : '') });
       if (this.anim) cell.style.setProperty('--mc-d', String(i));
       const h = cell.createDiv({ cls: 'mc-day-h' });
       h.createSpan({ cls: 'mc-num', text: String(d.getDate()) });
@@ -2218,7 +2513,7 @@ class SettingsTab extends PluginSettingTab {
     const p = this.plugin, redraw = () => p.store.emit();
     this.head(c, 'Calendar');
     new Setting(c).setName('Week starts on Monday').addToggle(t => t.setValue(p.settings.weekStartsMonday).onChange(async v => { p.settings.weekStartsMonday = v; await p.save(); redraw(); }));
-    new Setting(c).setName('Cover size').setDesc('Width of each cover in the calendar, in pixels (also adjustable from the calendar toolbar).')
+    new Setting(c).setName('Cover size').setDesc('Width of each cover in the calendar, in pixels (there is also a slider under the calendar).')
       .addSlider(s => s.setLimits(24, 120, 2).setValue(p.settings.coverWidth).setDynamicTooltip().onChange(async v => { p.settings.coverWidth = v; await p.save(); redraw(); }));
     new Setting(c).setName('Shape covers by media type').setDesc('Podcasts are square, games are 3:4, and books, movies and shows are posters. Turn off to give every cover the same poster shape.')
       .addToggle(t => t.setValue(p.settings.coverShapes !== false).onChange(async v => { p.settings.coverShapes = COVER_SHAPES = v; await p.save(); redraw(); }));
@@ -2232,9 +2527,9 @@ class SettingsTab extends PluginSettingTab {
     this.head(c, 'Insights', 'The strip above the calendar.');
     new Setting(c).setName('Month in review').setDesc('Distinct titles, days with something, busiest day, revisits, a type breakdown and top genres for the month on screen.')
       .addToggle(t => t.setValue(p.settings.showReview !== false).onChange(async v => { p.settings.showReview = v; await p.save(); redraw(); }));
-    new Setting(c).setName('On this day').setDesc('What you logged on today’s date in earlier years.')
+    new Setting(c).setName('On this day').setDesc('What you logged on today’s date in earlier years, under the calendar. Also in the ⋯ menu.')
       .addToggle(t => t.setValue(p.settings.showOnThisDay !== false).onChange(async v => { p.settings.showOnThisDay = v; await p.save(); redraw(); }));
-    new Setting(c).setName('Show month in review when the calendar opens').setDesc('The chart button in the toolbar shows or hides it any time. Starts hidden on phones by default.')
+    new Setting(c).setName('Show month in review when the calendar opens').setDesc('The ⋯ menu in the calendar shows or hides it any time. Starts hidden on phones by default.')
       .addToggle(t => t.setValue(p.settings.reviewOpen !== false).onChange(async v => { p.settings.reviewOpen = v; await p.save(); redraw(); }));
   }
 
@@ -2267,7 +2562,7 @@ class SettingsTab extends PluginSettingTab {
       .addText(t => t.setPlaceholder('username').setValue(p.settings.lbxUser || '').onChange(async v => { p.settings.lbxUser = lbxUserName(v); await p.save(); p.paintLbx(); }));
     new Setting(c).setName('Refresh automatically').setDesc('When Obsidian starts, when you come back to it, and every half hour.')
       .addToggle(t => t.setValue(p.settings.lbxAuto !== false).onChange(async v => { p.settings.lbxAuto = v; await p.save(); }));
-    new Setting(c).setName('Refresh now').setDesc('Also a button in the calendar’s toolbar, and a command.')
+    new Setting(c).setName('Refresh now').setDesc('Also in the calendar’s ⋯ menu, and a command.')
       .addButton(b => b.setButtonText('Refresh').onClick(() => p.lbx.sync(false)));
   }
 
@@ -2305,6 +2600,7 @@ module.exports = class MediaCalendarPlugin extends Plugin {
   async onload() {
     APP = this.app;
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    if (TYPES.every(t => !this.shows(t))) this.settings.hiddenTypes = []; // never open on an empty-looking calendar
     COVER_SHAPES = this.settings.coverShapes !== false;
     GLASS_BLUR = Number.isFinite(+this.settings.modalBlur) ? +this.settings.modalBlur : DEFAULTS.modalBlur;
     this.store = new Store(this);
@@ -2367,6 +2663,23 @@ module.exports = class MediaCalendarPlugin extends Plugin {
       if (!quiet) new Notice(`Couldn’t fetch info: ${err.message}`);
       return false;
     }
+  }
+  /** Opening a card looks up what is missing, quietly, for every day the title is logged on. */
+  async fillInfo(id) {
+    const e = this.store.get(id), s = this.settings, busy = (this.filling = this.filling || new Set());
+    if (!e || e.d || e.noMatch || NO_INFO.has(e.type) || s.fetchInfo === false || this.store.locked || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+    const k = [e.type, norm(e.title), e.year].join('|'); if (busy.has(k)) return;
+    busy.add(k);
+    try {
+      const ids = this.store.sameTitle(e).filter(x => !x.d).map(x => x.id), same = x => x && !x.d && x.type === e.type && x.title === e.title && x.src === e.src && x.pid === e.pid;
+      const m = e.src && e.pid ? e : await findMatch(s, e), d = m && (await fetchDetails(s, m.src, m.pid));
+      const list = ids.map(i => this.store.get(i)).filter(same).map(x => { // not the ones deleted, renamed or matched meanwhile
+        if (!d) return [x.id, { noMatch: true }];
+        const cover = (m !== e && m.coverUrl) || d.coverUrl;
+        return [x.id, { src: m.src, pid: m.pid, d, noMatch: false, ...(!x.coverUrl && cover ? { coverUrl: cover } : {}), ...(!x.year && d.year ? { year: d.year } : {}) }];
+      });
+      await this.store.patchMany(list);
+    } catch (err) { console.warn('Media Calendar: could not fetch info for', e.title, err); } finally { busy.delete(k); } // tried again the next time it is opened
   }
   /** Matches an entry, and every other day of the same title, to another online title. Covers and stills you chose yourself stay. */
   async rematch(id, r) {
