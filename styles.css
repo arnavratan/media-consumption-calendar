@@ -117,14 +117,14 @@
   display: flex; flex-wrap: nowrap; align-items: flex-start; justify-content: flex-start;
   gap: 0; padding: 9px 2px 2px;           /* top padding leaves room for a lifted card */
 }
-.mc-stacked .mc-slot { /* never wider than the day, and a little narrower when others peek out behind it, so no cover is cut off */
-  --mc-w: min(var(--mc-cover-w, 44px), max(100cqw - 10px * var(--mc-behind, 0), 60cqw));
+.mc-stacked .mc-slot { /* one size on every day, however many covers it has: always a little narrower than the day, leaving room for the ones peeking out behind */
+  --mc-w: min(var(--mc-cover-w, 44px), 100cqw - 10px, 80cqw);
   position: relative; flex: 0 0 var(--mc-w); width: var(--mc-w); cursor: pointer;
   margin-top: calc(var(--mc-w) * (var(--mc-tall, 1.5) - var(--mc-hr, 1.5))); /* shorter shapes stand on the same line as the tallest one that day */
 }
 .mc-stacked .mc-slot:not(:first-child) {
   /* visible strip per card: shrinks as more cards are added so the whole deck fits the day cell */
-  margin-left: calc(clamp(3px, (100cqw - var(--mc-w)) / var(--mc-gaps, 1), var(--mc-w) * 0.6) - var(--mc-w));
+  margin-left: calc(min((100cqw - var(--mc-w)) / var(--mc-gaps, 1), var(--mc-w) * 0.6) - var(--mc-w));
 }
 .mc-stacked .mc-slot .mc-cover { width: 100%; transition: transform .18s ease, box-shadow .18s ease; }
 @media (hover: hover) {                    /* no sticky "lift" on touch screens */

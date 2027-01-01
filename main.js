@@ -2137,7 +2137,7 @@ class CalView extends ItemView {
       let shown, hidden;
       if (stacked) { // a deck: the first card is in front, the rest peek out behind it
         shown = items.slice(0, max); hidden = items.length - shown.length;
-        covers.style.setProperty('--mc-gaps', String(Math.max(shown.length - 1, 1))); covers.style.setProperty('--mc-behind', String(Math.max(shown.length - 1, 0)));
+        covers.style.setProperty('--mc-gaps', String(Math.max(shown.length - 1, 1)));
       } else { const over = items.length > max; shown = over ? items.slice(0, max - 1) : items; hidden = items.length - shown.length; }
       if (stacked) covers.style.setProperty('--mc-tall', Math.max(1, ...shown.map(e => coverH(e.type))).toFixed(4)); // different shapes stand on one line, like books on a shelf
       shown.forEach((e, idx) => {
