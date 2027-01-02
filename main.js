@@ -844,6 +844,7 @@ function againMark(parent, info) {
 
 let GLASS_BLUR = DEFAULTS.modalBlur; // px; kept in sync with the "Window blur" setting
 function applyGlass(modal) { // lets the stylesheet's frosted-glass blur follow the setting
+  modal.containerEl.addClass('mc-window');
   modal.containerEl.style.setProperty('--mc-glass-blur', GLASS_BLUR + 'px');
 }
 function sizeModal(modal, plugin) {
@@ -2092,7 +2093,7 @@ class CalView extends ItemView {
     const cell = inside(box) && [...box.querySelectorAll('.mc-day')].find(inside);
     if (!cell) return;
     if (cell.dataset.date !== st.e.date) { st.target = { date: cell.dataset.date }; cell.classList.add('drop'); return; }
-    const over = [...cell.querySelectorAll('[data-id]')].filter(c => c.dataset.id !== st.e.id && inside(c)).sort((p, q) => (parseInt(q.style.zIndex, 10) || 0) - (parseInt(p.style.zIndex, 10) || 0))[0]; // the frontmost of overlapping covers
+    const over = [...cell.querySelectorAll('[data-id]')].filter(c => c.dataset.id !== st.e.id && inside(c)).sort((p, q) => (parseInt(q.style.getPropertyValue('--mc-z'), 10) || 0) - (parseInt(p.style.getPropertyValue('--mc-z'), 10) || 0))[0]; // the frontmost of overlapping covers
     if (!over) return;
     const r = over.getBoundingClientRect(), after = x > r.left + r.width / 2;
     st.target = { id: over.dataset.id, after }; over.classList.add(after ? 'mc-drop-after' : 'mc-drop-before');
@@ -2143,7 +2144,7 @@ class CalView extends ItemView {
       shown.forEach((e, idx) => {
         const host = stacked ? covers.createDiv({ cls: 'mc-slot' }) : covers; // the slot stays put while its card lifts, so hovering doesn't flicker
         const el = coverEl(host, e), hit = stacked ? host : el;
-        if (stacked) { host.style.zIndex = String(shown.length - idx); host.style.setProperty('--mc-hr', coverH(e.type).toFixed(4)); }
+        if (stacked) { host.style.setProperty('--mc-z', String(shown.length - idx)); host.style.setProperty('--mc-hr', coverH(e.type).toFixed(4)); }
         hit.setAttr('title', `${e.title} (${[e.type, epsLabel(e.eps)].filter(Boolean).join(', ')})`);
         hit.dataset.id = e.id; if (this.sel.has(e.id)) hit.addClass('is-sel');
         hit.onclick = ev => { ev.stopPropagation(); if (this.selecting) { this.toggleSel(e.id); return; } new DetailsModal(this.app, this.plugin, e).open(); };
